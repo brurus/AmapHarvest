@@ -72,16 +72,19 @@ final class GPXXMLDelegate: NSObject, XMLParserDelegate {
         default: break
         }
     }
+
+    /// 外部设置轨迹名（track 是 private(set)，只能在类内改）
+    func setName(_ n: String) { track.name = n }
 }
 
 enum GPXImporter {
     static func parse(url: URL) -> GPXTrack? {
-        guard let data = try? Data(contentsOf: url),
-              let p = XMLParser(data: data) else { return nil }
+        guard let data = try? Data(contentsOf: url) else { return nil }
+        let p = XMLParser(data: data)
         let d = GPXXMLDelegate()
         p.delegate = d
         guard p.parse(), !d.track.points.isEmpty else { return nil }
-        if d.track.name.isEmpty { d.track.name = url.deletingPathExtension().lastPathComponent }
+        if d.track.name.isEmpty { d.setName(url.deletingPathExtension().lastPathComponent) }
         return d.track
     }
 
