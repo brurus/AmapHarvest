@@ -81,15 +81,29 @@ final class GPXXMLDelegate: NSObject, XMLParserDelegate {
 }
 
 enum GPXImporter {
-    static func parse(url: URL) -> GPXTrack? {
-        guard let data = try? Data(contentsOf: url) else { return nil }
+    struct ParseResult {
+        var track: GPXTrack?
+        var diagnostic: String
+    }
+
+    static func parse(url: URL) -> ParseResult {
+        guard let data = try? Data(contentsOf: url) else {
+            return ParseResult(track: nil, diagnostic: "无法读取文件：\(url.lastPathComponent)")
+        }
         let p = XMLParser(data: data)
         let d = GPXXMLDelegate()
         p.delegate = d
         _ = p.parse()   // 非致命错误不放弃：只要收到点就算成功
-        guard !d.track.points.isEmpty else { return nil }
+
+        var diag = "文件 \(data.count) 字节 · 解析出 \(d.track.points.count) 个点"
+        if let e = p.parserError {
+            diag += "\nXML错误: \(e.localizedDescription)（行 \(p.lineNumber) 列 \(p.columnNumber)）"
+        }
+        guard !d.track.points.isEmpty else {
+            return ParseResult(track: nil, diagnostic: diag + "\n0 个点，文件里没有 trkpt 坐标")
+        }
         if d.track.name.isEmpty { d.setName(url.deletingPathExtension().lastPathComponent) }
-        return d.track
+        return ParseResult(track: d.track, diagnostic: diag)
     }
 
     static func haversine(_ la1: Double, _ lo1: Double, _ la2: Double, _ lo2: Double) -> Double {
