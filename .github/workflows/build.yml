@@ -2,6 +2,9 @@ name: build-ipa
 
 on:
   workflow_dispatch:
+  push:
+    branches: [main]
+
 jobs:
   build:
     runs-on: xcode-27
