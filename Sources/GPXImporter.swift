@@ -1,6 +1,6 @@
 import Foundation
 
-// MARK: - GPX 解析（XMLParser，支持多 trkseg / time / speed）
+// MARK: - 轨迹文件解析（GPX / KML / 高德JSON / CSV 自动识别）
 
 struct GPXPoint {
     var lat: Double = 0
@@ -22,6 +22,8 @@ struct GPXTrack {
     }
 }
 
+// MARK: - GPX 解析（XMLParser，支持多 trkseg / time / speed）
+
 final class GPXXMLDelegate: NSObject, XMLParserDelegate {
     private(set) var track = GPXTrack()
     private var cur = GPXPoint()
@@ -32,7 +34,7 @@ final class GPXXMLDelegate: NSObject, XMLParserDelegate {
 
     func parser(_ p: XMLParser, didStartElement n: String, _: String?, _: String?, attributes a: [String: String]) {
         switch n {
-        case "trkpt":
+        case "trkpt", "rtept", "wpt":
             // 关键：自闭合 <trkpt .../> 只触发 didStartElement、不触发 didEndElement，
             // 所以点必须在 start 处就入列；time/speed 结束时回写最后一个点
             cur = GPXPoint()
@@ -80,6 +82,40 @@ final class GPXXMLDelegate: NSObject, XMLParserDelegate {
     func setName(_ n: String) { track.name = n }
 }
 
+// MARK: - KML 解析（<coordinates> / <gx:coord>）
+
+final class KMLDelegate: NSObject, XMLParserDelegate {
+    private(set) var track = GPXTrack()
+    private var inCoords = false
+    private var inGXCoord = false
+    private var buf = ""
+
+    func parser(_ p: XMLParser, didStartElement n: String, _: String?, _: String?, attributes _: [String: String]) {
+        let tag = (n as NSString).replacingOccurrences(of: "gx:", with: "")  // 去命名空间前缀 gx:coord
+        if tag == "coordinates" || tag == "coord" {
+            inCoords = tag == "coordinates"; inGXCoord = tag == "coord"; buf = ""
+        }
+    }
+    func parser(_: XMLParser, foundCharacters s: String) {
+        if inCoords || inGXCoord { buf += s }
+    }
+    func parser(_: XMLParser, didEndElement n: String, _: String?, _: String?) {
+        let tag = (n as NSString).replacingOccurrences(of: "gx:", with: "")
+        guard inCoords || inGXCoord else { return }
+        let text = buf.replacingOccurrences(of: "\n", with: " ").replacingOccurrences(of: "\r", with: " ")
+        // <coordinates>：lon,lat[,alt] lon,lat … ；<gx:coord>：lon,lat[,alt] 单点
+        for token in text.split(whereSeparator: { $0 == " " }) {
+            let c = token.split(separator: ",")
+            if c.count >= 2, let lo = Double(c[0]), let la = Double(c[1]) {
+                track.points.append(GPXPoint(lat: la, lon: lo))
+            }
+        }
+        inCoords = false; inGXCoord = false; buf = ""
+    }
+}
+
+// MARK: - 总入口
+
 enum GPXImporter {
     struct ParseResult {
         var track: GPXTrack?
@@ -87,23 +123,167 @@ enum GPXImporter {
     }
 
     static func parse(url: URL) -> ParseResult {
-        guard let data = try? Data(contentsOf: url) else {
+        guard let data = try? Data(contentsOf: url), !data.isEmpty else {
             return ParseResult(track: nil, diagnostic: "无法读取文件：\(url.lastPathComponent)")
         }
+        let name = url.deletingPathExtension().lastPathComponent
+        let headText = String(data: data.prefix(2048), encoding: .utf8) ?? ""
+        let lower = headText.lowercased()
+        let bytes = data.count
+
+        // ---- 按文件头嗅探格式 ----
+        if lower.contains("<kml") || (url.pathExtension.lowercased() == "kml" && lower.contains("<")) {
+            return parseKML(data, name: name, bytes: bytes)
+        }
+        if lower.contains("<gpx") || lower.contains("trkpt") {
+            return parseGPX(data, name: name, bytes: bytes)
+        }
+        let trimmed = headText.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.hasPrefix("{") || trimmed.hasPrefix("[") {
+            return parseJSONFile(data, name: name, bytes: bytes)
+        }
+        if lower.contains("<html") || lower.contains("<!doctype") {
+            return ParseResult(track: nil,
+                diagnostic: "文件 \(bytes) 字节\n内容是 HTML 网页，不是轨迹文件（多半下载时被重定向到登录页了）\n文件头: \(snip(headText))")
+        }
+        // 兜底：当 CSV / 纯文本坐标试一次
+        return parseCSV(data, name: name, bytes: bytes)
+    }
+
+    // MARK: GPX
+    private static func parseGPX(_ data: Data, name: String, bytes: Int) -> ParseResult {
         let p = XMLParser(data: data)
         let d = GPXXMLDelegate()
         p.delegate = d
         _ = p.parse()   // 非致命错误不放弃：只要收到点就算成功
-
-        var diag = "文件 \(data.count) 字节 · 解析出 \(d.track.points.count) 个点"
+        if !d.track.points.isEmpty {
+            if d.track.name.isEmpty { d.setName(name) }
+            return ParseResult(track: d.track, diagnostic: "GPX · \(bytes) 字节 · \(d.track.points.count) 个点")
+        }
+        var diag = "文件 \(bytes) 字节 · 解析出 \(d.track.points.count) 个点"
         if let e = p.parserError {
             diag += "\nXML错误: \(e.localizedDescription)（行 \(p.lineNumber) 列 \(p.columnNumber)）"
         }
-        guard !d.track.points.isEmpty else {
-            return ParseResult(track: nil, diagnostic: diag + "\n0 个点，文件里没有 trkpt 坐标")
+        diag += "\nXML 里没有 trkpt 坐标\n文件头: \(snip(String(data: data.prefix(200), encoding: .utf8) ?? ""))"
+        return ParseResult(track: nil, diagnostic: diag)
+    }
+
+    // MARK: KML
+    private static func parseKML(_ data: Data, name: String, bytes: Int) -> ParseResult {
+        let p = XMLParser(data: data)
+        let d = KMLDelegate()
+        p.delegate = d
+        _ = p.parse()
+        if !d.track.points.isEmpty {
+            d.track.name = name
+            return ParseResult(track: d.track, diagnostic: "KML · \(bytes) 字节 · \(d.track.points.count) 个点")
         }
-        if d.track.name.isEmpty { d.setName(url.deletingPathExtension().lastPathComponent) }
-        return ParseResult(track: d.track, diagnostic: diag)
+        return ParseResult(track: nil,
+            diagnostic: "KML 但没解析出坐标 · \(bytes) 字节\n文件头: \(snip(String(data: data.prefix(200), encoding: .utf8) ?? ""))")
+    }
+
+    // MARK: JSON（高德行程导出：polyline "lng,lat;lng,lat" / 点对象数组）
+    private static func parseJSONFile(_ data: Data, name: String, bytes: Int) -> ParseResult {
+        var pts: [GPXPoint] = []
+        if let obj = try? JSONSerialization.jsonObject(with: data) {
+            collect(from: obj, into: &pts)
+        }
+        pts = valid(pts)
+        if !pts.isEmpty {
+            return ParseResult(track: GPXTrack(name: name, points: pts),
+                               diagnostic: "JSON · \(bytes) 字节 · \(pts.count) 个点")
+        }
+        return ParseResult(track: nil,
+            diagnostic: "JSON · \(bytes) 字节 · 没找到可用的坐标字段\n文件头: \(snip(String(data: data.prefix(200), encoding: .utf8) ?? ""))")
+    }
+
+    /// 已在 collect 内显式处理的键，values 递归时跳过（防重复收集）
+    private static let handledKeys: Set<String> = [
+        "lng", "longitude", "lon", "lat", "latitude",
+        "polyline", "line", "coords", "path", "track", "points"
+    ]
+
+    /// 递归收集：点对象（lng/lat、longitude/latitude）与 polyline 字符串
+    private static func collect(from obj: Any, into pts: inout [GPXPoint]) {
+        switch obj {
+        case let dict as [String: Any]:
+            let lngs = [dict["lng"], dict["longitude"], dict["lon"]].compactMap { $0 }
+            let lats = [dict["lat"], dict["latitude"]].compactMap { $0 }
+            if let lo = num(lngs.first), let la = num(lats.first) {
+                pts.append(GPXPoint(lat: la, lon: lo))
+            }
+            for k in handledKeys where !["lng", "longitude", "lon", "lat", "latitude"].contains(k) {
+                if let s = dict[k] as? String { polyline(s, into: &pts) }
+            }
+            for (k, v) in dict where !handledKeys.contains(k) {
+                collect(from: v, into: &pts)
+            }
+        case let arr as [Any]:
+            for v in arr { collect(from: v, into: &pts) }
+        default: break
+        }
+    }
+
+    private static func num(_ v: Any?) -> Double? {
+        if let d = v as? Double { return d }
+        if let i = v as? Int { return Double(i) }
+        if let s = v as? String { return Double(s) }
+        return nil
+    }
+
+    /// "lng,lat;lng,lat" / "lng,lat lng,lat" / "lng,lat|lng,lat"
+    private static func polyline(_ s: String, into pts: inout [GPXPoint]) {
+        for pair in s.split(whereSeparator: { ";| \n\r\t".contains($0) }) {
+            let c = pair.split(separator: ",")
+            if c.count >= 2, let lo = Double(c[0]), let la = Double(c[1]) {
+                pts.append(GPXPoint(lat: la, lon: lo))
+            }
+        }
+    }
+
+    // MARK: CSV / 纯文本（每行 lng,lat 或 lat,lng 自动判向）
+    private static func parseCSV(_ data: Data, name: String, bytes: Int) -> ParseResult {
+        guard let text = String(data: data, encoding: .utf8) else {
+            return ParseResult(track: nil,
+                diagnostic: "文件 \(bytes) 字节 · 非 UTF-8 文本，格式未识别\n文件头(hex): \(data.prefix(24).map { String(format: "%02x", $0) }.joined(separator: " "))")
+        }
+        var pts: [GPXPoint] = []
+        var sawLngFirst = 0, sawLatFirst = 0
+        for line in text.split(whereSeparator: { $0 == "\n" || $0 == "\r" }) {
+            let c = line.split(whereSeparator: { ",;\t ".contains($0) })
+            guard c.count >= 2, let a = Double(c[0]), let b = Double(c[1]) else { continue }
+            // 经度绝对值通常大于纬度（中国 73~135 vs 3~54）
+            if abs(a) > abs(b) { sawLngFirst += 1; pts.append(GPXPoint(lat: b, lon: a)) }
+            else { sawLatFirst += 1; pts.append(GPXPoint(lat: a, lon: b)) }
+        }
+        // 若判定列序与多数行相反，重排
+        if sawLatFirst > sawLngFirst * 3 {
+            pts = pts.map { GPXPoint(lat: $0.lon, lon: $0.lat) }
+        }
+        pts = valid(pts)
+        if !pts.isEmpty {
+            return ParseResult(track: GPXTrack(name: name, points: pts),
+                               diagnostic: "CSV · \(bytes) 字节 · \(pts.count) 个点")
+        }
+        return ParseResult(track: nil,
+            diagnostic: "文件 \(bytes) 字节 · 识别不出任何轨迹格式（GPX/KML/JSON/CSV 都试过了）\n文件头: \(snip(text))")
+    }
+
+    // MARK: 公共
+    /// 剔除明显非法坐标（0,0 / 超范围）
+    private static func valid(_ pts: [GPXPoint]) -> [GPXPoint] {
+        pts.filter { p in
+            p.lat != 0 && p.lon != 0 && abs(p.lat) <= 90 && abs(p.lon) <= 180
+        }
+    }
+
+    /// 文件头诊断摘要：压平换行、截 160 字符
+    private static func snip(_ s: String) -> String {
+        let flat = s
+            .replacingOccurrences(of: "\r", with: " ")
+            .replacingOccurrences(of: "\n", with: " ⏎ ")
+            .trimmingCharacters(in: .whitespaces)
+        return String(flat.prefix(160))
     }
 
     static func haversine(_ la1: Double, _ lo1: Double, _ la2: Double, _ lo2: Double) -> Double {

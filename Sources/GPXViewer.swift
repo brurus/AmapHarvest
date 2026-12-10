@@ -120,8 +120,9 @@ struct GPXListView: View {
 struct DocumentPicker: UIViewControllerRepresentable {
     var onPick: (URL) -> Void
     func makeUIViewController(context: Context) -> UIDocumentPickerViewController {
-        var types: [UTType] = [.xml]
+        var types: [UTType] = [.xml, .json, .text, .data]
         if let g = UTType(filenameExtension: "gpx") { types.insert(g, at: 0) }
+        if let k = UTType(filenameExtension: "kml") { types.append(k) }
         let vc = UIDocumentPickerViewController(forOpeningContentTypes: types, asCopy: true)
         vc.allowsMultipleSelection = false
         vc.delegate = context.coordinator
@@ -153,7 +154,7 @@ struct GPXPlayerView: View {
             } else {
                 VStack(spacing: 8) {
                     Image(systemName: "exclamationmark.triangle").font(.system(size: 40)).foregroundColor(.orange)
-                    Text("解析失败：不是有效 GPX").font(.footnote)
+                    Text("解析失败：无法识别的轨迹格式").font(.footnote)
                     Text(diag).font(.system(.caption2, design: .monospaced))
                         .foregroundColor(.secondary).multilineTextAlignment(.center)
                         .padding(.horizontal, 16)
