@@ -25,7 +25,8 @@ jobs:
             archive \
             CODE_SIGNING_ALLOWED=NO \
             CODE_SIGNING_REQUIRED=NO \
-            CODE_SIGN_IDENTITY="" | xcpretty || exit 1
+            CODE_SIGN_IDENTITY="" 2>&1 | tee build.log; test ${PIPESTATUS[0]} -eq 0
+            grep -E "error:" build.log | head -40 || true
 
       - name: 有签名 secret 则重签
         env:
