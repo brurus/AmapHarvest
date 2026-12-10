@@ -33,9 +33,12 @@ final class GPXXMLDelegate: NSObject, XMLParserDelegate {
     func parser(_ p: XMLParser, didStartElement n: String, _: String?, _: String?, attributes a: [String: String]) {
         switch n {
         case "trkpt":
+            // 关键：自闭合 <trkpt .../> 只触发 didStartElement、不触发 didEndElement，
+            // 所以点必须在 start 处就入列；time/speed 结束时回写最后一个点
             cur = GPXPoint()
             cur.lat = Double(a["lat"] ?? "") ?? 0
             cur.lon = Double(a["lon"] ?? "") ?? 0
+            if cur.lat != 0 || cur.lon != 0 { track.points.append(cur) }
         case "time": inTime = true; timeBuf = ""
         case "speed": inSpeed = true; speedBuf = ""
         case "name":
@@ -58,12 +61,12 @@ final class GPXXMLDelegate: NSObject, XMLParserDelegate {
             inTime = false
             let f = ISO8601DateFormatter()
             f.formatOptions = [.withInternetDateTime]
-            cur.time = f.date(from: timeBuf.trimmingCharacters(in: .whitespaces))
+            let t = f.date(from: timeBuf.trimmingCharacters(in: .whitespaces))
+            if !track.points.isEmpty { track.points[track.points.count - 1].time = t }
         case "speed":
             inSpeed = false
-            cur.speed = Double(speedBuf.trimmingCharacters(in: .whitespaces))
-        case "trkpt":
-            if cur.lat != 0 || cur.lon != 0 { track.points.append(cur) }
+            let v = Double(speedBuf.trimmingCharacters(in: .whitespaces))
+            if !track.points.isEmpty { track.points[track.points.count - 1].speed = v }
         case "name":
             if inTrackName {
                 track.name = nameBuf.trimmingCharacters(in: .whitespaces)
@@ -83,7 +86,8 @@ enum GPXImporter {
         let p = XMLParser(data: data)
         let d = GPXXMLDelegate()
         p.delegate = d
-        guard p.parse(), !d.track.points.isEmpty else { return nil }
+        _ = p.parse()   // 非致命错误不放弃：只要收到点就算成功
+        guard !d.track.points.isEmpty else { return nil }
         if d.track.name.isEmpty { d.setName(url.deletingPathExtension().lastPathComponent) }
         return d.track
     }
