@@ -22,10 +22,11 @@ struct GPXTrack {
     }
 }
 
-// MARK: - GPX 解析（XMLParser，支持多 trkseg / time / speed）
+// MARK: - GPX 解析（正则直扫为主，XMLParser 为备用诊断）
 
 final class GPXXMLDelegate: NSObject, XMLParserDelegate {
     private(set) var track = GPXTrack()
+    private(set) var elementCount = 0
     private var cur = GPXPoint()
     private var inTime = false
     private var inSpeed = false
@@ -33,6 +34,7 @@ final class GPXXMLDelegate: NSObject, XMLParserDelegate {
     private var speedBuf = ""
 
     func parser(_ p: XMLParser, didStartElement n: String, _: String?, _: String?, attributes a: [String: String]) {
+        elementCount += 1
         switch n {
         case "trkpt", "rtept", "wpt":
             // 关键：自闭合 <trkpt .../> 只触发 didStartElement、不触发 didEndElement，
@@ -155,31 +157,97 @@ enum GPXImporter {
 
     // MARK: GPX
     private static func parseGPX(_ data: Data, name: String, bytes: Int) -> ParseResult {
+        guard let text = String(data: data, encoding: .utf8) else {
+            return ParseResult(track: nil,
+                diagnostic: "GPX · \(bytes) 字节 · 非 UTF-8")
+        }
+        // ---- 主路：正则直扫（不依赖 XMLParser）----
+        // 自闭合在前，防止混排文件里开标签吞掉后续正文
+        var pts: [GPXPoint] = []
+        let tagRe = try! NSRegularExpression(pattern:
+            "<(?:trkpt|rtept|wpt)\\b([^>]*?)/>|<(trkpt|rtept|wpt)\\b([^>]*?)>([\\s\\S]*?)</\\2>")
+        let ns = text as NSString
+        for m in tagRe.matches(in: text, range: NSRange(text.startIndex..., in: text)) {
+            let isSelfClosing = m.range(at: 1).location != NSNotFound
+            let attrStr = ns.substring(with: isSelfClosing ? m.range(at: 1) : m.range(at: 3))
+            let la = attrNum(attrStr, "lat"), lo = attrNum(attrStr, "lon")
+            guard la != 0 || lo != 0 else { continue }
+            var pt = GPXPoint(lat: la, lon: lo)
+            if !isSelfClosing {
+                let body = ns.substring(with: m.range(at: 4))
+                if let t = innerTag(body, "time").flatMap(isoDate) { pt.time = t }
+                if let s = innerTag(body, "speed").flatMap({ Double($0) }) { pt.speed = s }
+            }
+            pts.append(pt)
+        }
+        let trackName = firstTagContent(text, "name") ?? ""
+        if !pts.isEmpty {
+            return ParseResult(track: GPXTrack(name: trackName.isEmpty ? name : trackName, points: pts),
+                               diagnostic: "GPX · \(bytes) 字节 · 正则扫出 \(pts.count) 个点")
+        }
+
+        // ---- 备用：XMLParser + 回调计数诊断 ----
         let p = XMLParser(data: data)
         let d = GPXXMLDelegate()
         p.delegate = d
-        _ = p.parse()   // 非致命错误不放弃：只要收到点就算成功
+        _ = p.parse()
         if !d.track.points.isEmpty {
             if d.track.name.isEmpty { d.setName(name) }
-            return ParseResult(track: d.track, diagnostic: "GPX · \(bytes) 字节 · \(d.track.points.count) 个点")
+            return ParseResult(track: d.track, diagnostic: "GPX · \(bytes) 字节 · XMLParser \(d.track.points.count) 个点")
         }
-        var diag = "文件 \(bytes) 字节 · 解析出 \(d.track.points.count) 个点"
+        var diag = "文件 \(bytes) 字节 · 正则 0 点 · XMLParser 回调 \(d.elementCount) 个元素 · 解析出 \(d.track.points.count) 个点"
         if let e = p.parserError {
             diag += "\nXML错误: \(e.localizedDescription)（行 \(p.lineNumber) 列 \(p.columnNumber)）"
         }
-        diag += "\nXML 里没有 trkpt 坐标\n文件头: \(snip(String(data: data.prefix(200), encoding: .utf8) ?? ""))"
+        diag += "\n文件头: \(snip(String(data: data.prefix(200), encoding: .utf8) ?? ""))"
         return ParseResult(track: nil, diagnostic: diag)
     }
 
-    // MARK: KML
+    // MARK: 属性/子标签小工具
+    private static func attrNum(_ s: String, _ key: String) -> Double {
+        let re = try! NSRegularExpression(pattern: "\(key)\\s*=\\s*\"([^\"]+)\"")
+        guard let m = re.firstMatch(in: s, range: NSRange(s.startIndex..., in: s)) else { return 0 }
+        return Double((s as NSString).substring(with: m.range(at: 1))) ?? 0
+    }
+    private static func innerTag(_ s: String, _ tag: String) -> String? {
+        let re = try! NSRegularExpression(pattern: "<\(tag)\\b[^>]*>([\\s\\S]*?)</\(tag)>")
+        guard let m = re.firstMatch(in: s, range: NSRange(s.startIndex..., in: s)) else { return nil }
+        let v = (s as NSString).substring(with: m.range(at: 1)).trimmingCharacters(in: .whitespacesAndNewlines)
+        return v.isEmpty ? nil : v
+    }
+    private static func firstTagContent(_ s: String, _ tag: String) -> String? {
+        innerTag(s, tag)
+    }
+    private static func isoDate(_ s: String) -> Date? {
+        let f = ISO8601DateFormatter()
+        f.formatOptions = [.withInternetDateTime]
+        if let d = f.date(from: s) { return d }
+        let f2 = ISO8601DateFormatter()
+        f2.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        return f2.date(from: s)
+    }
+
+    // MARK: KML（正则直扫 <coordinates> / <gx:coord>）
     private static func parseKML(_ data: Data, name: String, bytes: Int) -> ParseResult {
-        let p = XMLParser(data: data)
-        let d = KMLDelegate()
-        p.delegate = d
-        _ = p.parse()
-        if !d.track.points.isEmpty {
-            d.setName(name)
-            return ParseResult(track: d.track, diagnostic: "KML · \(bytes) 字节 · \(d.track.points.count) 个点")
+        guard let text = String(data: data, encoding: .utf8) else {
+            return ParseResult(track: nil, diagnostic: "KML · \(bytes) 字节 · 非 UTF-8")
+        }
+        var pts: [GPXPoint] = []
+        let re = try! NSRegularExpression(pattern:
+            "<(?:[a-zA-Z]+:)?(coordinates|coord)\\b[^>]*>([\\s\\S]*?)</(?:[a-zA-Z]+:)?\\1>")
+        for m in re.matches(in: text, range: NSRange(text.startIndex..., in: text)) {
+            let body = (text as NSString).substring(with: m.range(at: 2))
+            for token in body.split(whereSeparator: { $0 == " " || $0 == "\n" || $0 == "\r" || $0 == "\t" }) {
+                let c = token.split(separator: ",")
+                if c.count >= 2, let lo = Double(c[0]), let la = Double(c[1]) {
+                    pts.append(GPXPoint(lat: la, lon: lo))
+                }
+            }
+        }
+        pts = valid(pts)
+        if !pts.isEmpty {
+            return ParseResult(track: GPXTrack(name: name, points: pts),
+                               diagnostic: "KML · \(bytes) 字节 · 正则扫出 \(pts.count) 个点")
         }
         return ParseResult(track: nil,
             diagnostic: "KML 但没解析出坐标 · \(bytes) 字节\n文件头: \(snip(String(data: data.prefix(200), encoding: .utf8) ?? ""))")
