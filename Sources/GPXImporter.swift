@@ -90,6 +90,9 @@ final class KMLDelegate: NSObject, XMLParserDelegate {
     private var inGXCoord = false
     private var buf = ""
 
+    /// 外部设置轨迹名（track 是 private(set)，只能在类内改）
+    func setName(_ n: String) { track.name = n }
+
     func parser(_ p: XMLParser, didStartElement n: String, _: String?, _: String?, attributes _: [String: String]) {
         let tag = (n as NSString).replacingOccurrences(of: "gx:", with: "")  // 去命名空间前缀 gx:coord
         if tag == "coordinates" || tag == "coord" {
@@ -175,7 +178,7 @@ enum GPXImporter {
         p.delegate = d
         _ = p.parse()
         if !d.track.points.isEmpty {
-            d.track.name = name
+            d.setName(name)
             return ParseResult(track: d.track, diagnostic: "KML · \(bytes) 字节 · \(d.track.points.count) 个点")
         }
         return ParseResult(track: nil,
