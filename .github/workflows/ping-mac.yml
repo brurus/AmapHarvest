@@ -1,0 +1,7 @@
+name: ping-mac
+on: [workflow_dispatch]
+jobs:
+  t:
+    runs-on: macos-15
+    steps:
+      - run: echo MAC && xcodebuild -version
