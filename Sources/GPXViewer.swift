@@ -1,5 +1,6 @@
 import SwiftUI
 import WebKit
+import Combine
 import UniformTypeIdentifiers
 
 // MARK: - GPX 文件列表 + 回放页
@@ -14,7 +15,6 @@ enum GPXDir {
     }
 }
 
-@MainActor
 final class GPXLibrary: ObservableObject {
     @Published var files: [URL] = []
     @Published var importedNotice: String?
@@ -146,20 +146,18 @@ struct GPXPlayerView: View {
     @State private var track: GPXTrack?
 
     var body: some View {
-        Group {
+        VStack(spacing: 0) {
             if let t = track {
-                VStack(spacing: 0) {
-                    ReplayWebView(track: t).ignoresSafeArea(edges: .bottom)
-                }
-                .navigationTitle(t.name)
-                .navigationBarTitleDisplayMode(.inline)
+                ReplayWebView(track: t).ignoresSafeArea(edges: .bottom)
             } else {
-                VStack {
+                VStack(spacing: 8) {
                     Image(systemName: "exclamationmark.triangle").font(.system(size: 40)).foregroundColor(.orange)
-                    Text("解析失败：不是有效 GPX").font(.footnote).padding(.top, 8)
+                    Text("解析失败：不是有效 GPX").font(.footnote)
                 }
             }
         }
+        .navigationTitle(track?.name ?? "轨迹")
+        .navigationBarTitleDisplayMode(.inline)
         .toolbar {
             ToolbarItem(placement: .navigationBarLeading) {
                 Button("关闭") { dismiss() }
@@ -185,7 +183,7 @@ struct ReplayWebView: UIViewRepresentable {
         let html = Self.html(for: track)
         let dir = FileManager.default.temporaryDirectory
         let f = dir.appendingPathComponent("replay_\(Int.random(in: 0..<1_000_000)).html")
-        try? html.data(using: .utf8)?.write(to: f)
+        if let d = html.data(using: .utf8) { try? d.write(to: f) }
         w.loadFileURL(f, allowingReadAccessTo: dir)
         return w
     }
