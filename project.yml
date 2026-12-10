@@ -1,0 +1,29 @@
+name: AmapHarvest
+options:
+  bundleIdPrefix: com.zhudong
+  deploymentTarget:
+    iOS: "15.0"
+targets:
+  AmapHarvest:
+    type: application
+    platform: iOS
+    sources: [Sources]
+    info:
+      path: Info.plist
+      properties:
+        CFBundleDisplayName: 轨迹抓取
+        UILaunchScreen: {}
+        UIFileSharingEnabled: true
+        LSSupportsOpeningDocumentsInPlace: true
+        NSAppTransportSecurity:
+          NSAllowsArbitraryLoads: true
+
+schemes:
+  AmapHarvest:
+    build:
+      targets:
+        AmapHarvest: all
+    run:
+      config: Debug
+    archive:
+      config: Release
