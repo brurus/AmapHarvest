@@ -36,7 +36,7 @@ struct ContentView: View {
                     ForEach(store.trips) { t in
                         HStack {
                             Image(systemName: t.detailFetched ? "checkmark.circle.fill" : "circle")
-                            Text(t.id).font(.footnote).monospaced()
+                            Text(t.id).font(.system(.footnote, design: .monospaced))
                         }
                     }
                 }
