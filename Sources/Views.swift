@@ -23,7 +23,8 @@ struct SettingsView: View {
             Form {
                 Section("回放地图 Key（高德 Web端 JS API 类型）") {
                     TextField("lbs.amap.com 创建的 JS API Key", text: $cfg.mapJSKey).font(.footnote)
-                    Text("地图空白时更换此 Key：lbs.amap.com → 控制台 → 应用管理 → 添加 Key → 类型选 Web端(JS API)，域名白名单留空")
+                    TextField("安全密钥 securityJsCode（2021-12 后的新 Key 必填）", text: $cfg.securityJsCode).font(.footnote)
+                    Text("地图空白时：lbs.amap.com → 控制台 → 应用管理 → 你的 Key 旁边有「安全密钥」，复制填进来。Key 必须是 Web端(JS API) 类型，域名白名单留空")
                         .font(.caption2).foregroundColor(.secondary)
                 }
             }
