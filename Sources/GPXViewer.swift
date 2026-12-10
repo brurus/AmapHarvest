@@ -144,6 +144,7 @@ struct GPXPlayerView: View {
     let url: URL
     @Environment(\.dismiss) private var dismiss
     @State private var track: GPXTrack?
+    @State private var diag: String = ""
 
     var body: some View {
         VStack(spacing: 0) {
@@ -153,6 +154,9 @@ struct GPXPlayerView: View {
                 VStack(spacing: 8) {
                     Image(systemName: "exclamationmark.triangle").font(.system(size: 40)).foregroundColor(.orange)
                     Text("解析失败：不是有效 GPX").font(.footnote)
+                    Text(diag).font(.system(.caption2, design: .monospaced))
+                        .foregroundColor(.secondary).multilineTextAlignment(.center)
+                        .padding(.horizontal, 16)
                 }
             }
         }
@@ -169,7 +173,11 @@ struct GPXPlayerView: View {
                 }
             }
         }
-        .onAppear { track = GPXImporter.parse(url: url) }
+        .onAppear {
+            let r = GPXImporter.parse(url: url)
+            track = r.track
+            diag = r.diagnostic
+        }
     }
 }
 
@@ -189,9 +197,14 @@ struct ReplayWebView: UIViewRepresentable {
     }
     func updateUIView(_: WKWebView, context: Context) {}
 
-    // MARK: 回放 HTML（高德 JS API 2.0，GCJ02 零偏移）
+    // MARK: 回放 HTML（高德 JS API 2.0，GCJ02 零偏移，带自诊断浮层）
     static func html(for t: GPXTrack) -> String {
-        let key = AppConfig.shared.mapJSKey
+        let cfg = AppConfig.shared
+        let key = cfg.mapJSKey
+        // 安全密钥进 JS 字符串前做基础转义
+        let sec = cfg.securityJsCode
+            .replacingOccurrences(of: "\\", with: "\\\\")
+            .replacingOccurrences(of: "'", with: "\\'")
         let pts: [[String: Any]] = t.points.map { p in
             var d: [String: Any] = ["lng": p.lon, "lat": p.lat]
             if let ti = p.time { d["t"] = Int(ti.timeIntervalSince1970 * 1000) }
@@ -205,9 +218,16 @@ struct ReplayWebView: UIViewRepresentable {
         return """
         <!DOCTYPE html><html><head><meta charset="utf-8">
         <meta name="viewport" content="width=device-width,initial-scale=1,user-scalable=no">
+        <script>
+        window._AMapSecurityConfig = { securityJsCode: '\(sec)' };
+        </script>
         <script src="https://webapi.amap.com/maps?v=2.0&key=\(key)"></script>
         <style>
         html,body,#map{height:100%;margin:0} body{font-family:-apple-system,sans-serif}
+        #dbg{position:fixed;top:8px;left:8px;right:8px;z-index:999;max-height:40%;
+             overflow:hidden;background:rgba(255,235,235,.95);color:#b00;font-size:11px;
+             padding:6px 8px;border-radius:8px;white-space:pre-wrap;word-break:break-all;
+             box-shadow:0 1px 6px rgba(0,0,0,.2)}
         #hud{position:fixed;left:8px;right:8px;bottom:8px;background:rgba(255,255,255,.92);
              border-radius:12px;padding:10px 12px;box-shadow:0 2px 12px rgba(0,0,0,.18)}
         .row{display:flex;align-items:center;gap:8px}
@@ -216,7 +236,7 @@ struct ReplayWebView: UIViewRepresentable {
         .spd{background:#eee;color:#333;padding:4px 10px;border-radius:6px;font-size:13px}
         .spd.on{background:#1677ff;color:#fff}
         #info{font-size:12px;color:#555;margin-top:6px}
-        </style></head><body><div id="map"></div><div id="hud">
+        </style></head><body><div id="map"></div><div id="dbg"></div><div id="hud">
         <div class="row">
           <button id="btn">播放</button>
           <span class="spd on" data-x="1">x1</span>
@@ -226,9 +246,23 @@ struct ReplayWebView: UIViewRepresentable {
         </div>
         <div id="info"></div></div>
         <script>
+        const dbg = document.getElementById('dbg');
+        let hasErr = false;
+        function dmsg(m){ hasErr = true; dbg.style.display='block';
+          dbg.textContent = (dbg.textContent + '\\n' + m).slice(-600); }
+        window.onerror = (m,s,l)=>{ dmsg('JS错误: ' + m + ' (行' + l + ')'); };
+        window.addEventListener('unhandledrejection', e => dmsg('Promise: ' + e.reason));
         const PTS = \(json);
         const HAST = \(hasTime ? "true" : "false");
+        dbg.textContent = '加载中… ' + PTS.length + ' 点' + (HAST ? ' · 含时间轴' : ' · 无时间(1秒/点)') + ' · Key=' + '\(key.prefix(6))…';
+        dbg.style.display = 'block';
+        if (typeof AMap === 'undefined') {
+          dmsg('高德JS未加载：检查手机网络，或 Key 类型不是 Web端(JS API)。Key前6位=' + '\(key.prefix(6))');
+        } else {
         let map = new AMap.Map('map', {zoom:14});
+        map.on('error', e => dmsg('地图错误: ' + (e && e.info ? e.info : JSON.stringify(e))));
+        map.on('complete', () => { if (!hasErr) setTimeout(()=>{ dbg.style.display='none'; }, 2500);
+                                   else dbg.textContent += '\\n(地图已渲染完成，报错可能不影响回放)'; });
         const path = PTS.map(p => new AMap.LngLat(p.lng, p.lat));
         const line = new AMap.Polyline({path, strokeColor:'#1677ff', strokeWeight:6,
             strokeOpacity:.9, showDir:true, lineJoin:'round'});
@@ -281,6 +315,7 @@ struct ReplayWebView: UIViewRepresentable {
         function bearing(p,q){ const r=Math.PI/180,y=Math.log(Math.tan((q.lat-p.lat)*r/2+Math.PI/4));
           const x=(q.lng-p.lng)*r; return (Math.atan2(x,y)*180/Math.PI+360)%360; }
         update();
+        }
         </script></body></html>
         """
     }
