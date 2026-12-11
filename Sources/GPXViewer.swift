@@ -448,7 +448,6 @@ final class ReplayEngine: NSObject, ObservableObject, MLNMapViewDelegate {
     func attach(_ map: MLNMapView, track: GPXTrack) {
         self.map = map
         map.delegate = self
-        map.compassVisibility = .hidden
         map.logoView.isHidden = true
         map.isPitchEnabled = true
         map.isRotateEnabled = true
@@ -542,7 +541,7 @@ final class ReplayEngine: NSObject, ObservableObject, MLNMapViewDelegate {
 
         let sym = MLNSymbolStyleLayer(identifier: "car-sym", source: car)
         sym.iconImageName = NSExpression(forConstantValue: "car-icon")
-        sym.iconSize = NSExpression(forConstantValue: 0.85)
+        sym.iconScale = NSExpression(forConstantValue: 0.85)
         sym.iconRotationAlignment = NSExpression(forConstantValue: "map")
         sym.iconRotation = NSExpression(forKeyPath: "heading")
         sym.iconAllowsOverlap = NSExpression(forConstantValue: true)
@@ -553,16 +552,17 @@ final class ReplayEngine: NSObject, ObservableObject, MLNMapViewDelegate {
     private func fullShape() -> MLNShape? {
         guard pts.count > 1 else { return nil }
         let cs = pts.map { $0.coord }
-        return MLNPolylineFeature(coordinates: cs, count: cs.count)
+        return MLNPolylineFeature(coordinates: cs, count: UInt(cs.count))
     }
     private func doneShape() -> MLNShape? {
         guard doneIdx >= 1, pts.count > 1 else { return nil }
         var cs = Array(pts[0...min(doneIdx, pts.count-1)].map { $0.coord })
         cs.append(lastCarCoord)
-        return MLNPolylineFeature(coordinates: cs, count: cs.count)
+        return MLNPolylineFeature(coordinates: cs, count: UInt(cs.count))
     }
     private func carFeature() -> MLNShape {
-        let f = MLNPointFeature(coordinate: lastCarCoord)
+        let f = MLNPointFeature()
+        f.coordinate = lastCarCoord
         f.attributes = ["heading": lastHeading]
         return f
     }
