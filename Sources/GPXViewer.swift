@@ -1,5 +1,6 @@
 import SwiftUI
-import WebKit
+import MapKit
+import QuartzCore
 import Combine
 import UniformTypeIdentifiers
 
@@ -139,7 +140,7 @@ struct DocumentPicker: UIViewControllerRepresentable {
     }
 }
 
-// MARK: - 回放播放器（内嵌高德 JS API 地图，支持多轨迹文件）
+// MARK: - 回放播放器（原生 MapKit，零 Key，GCJ02 直画）
 
 struct GPXPlayerView: View {
     let url: URL
@@ -164,9 +165,9 @@ struct GPXPlayerView: View {
                     Text("解析中…").font(.footnote).foregroundColor(.secondary)
                 }.frame(maxWidth: .infinity, maxHeight: .infinity)
             } else if let t = selected {
-                ReplayWebView(track: t).ignoresSafeArea(edges: .bottom).id(t.name + "#\(t.points.count)")
+                ReplayPlayer(track: t).ignoresSafeArea(edges: .bottom).id(t.name + "#\(t.points.count)")
             } else if tracks.count == 1 {
-                ReplayWebView(track: tracks[0]).ignoresSafeArea(edges: .bottom).id(tracks[0].name)
+                ReplayPlayer(track: tracks[0]).ignoresSafeArea(edges: .bottom).id(tracks[0].name)
             } else if tracks.isEmpty {
                 VStack(spacing: 8) {
                     Image(systemName: "exclamationmark.triangle").font(.system(size: 40)).foregroundColor(.orange)
@@ -241,250 +242,361 @@ struct GPXPlayerView: View {
     }
 }
 
-struct ReplayWebView: UIViewRepresentable {
+// MARK: - 回放引擎（MapKit）
+
+private let kBlue = UIColor(red: 22/255, green: 119/255, blue: 255/255, alpha: 1)
+private let kGray = UIColor(red: 185/255, green: 198/255, blue: 216/255, alpha: 1)
+private let kOrange = UIColor(red: 1, green: 125/255, blue: 26/255, alpha: 1)
+
+final class CarAnnotation: NSObject, MKAnnotation {
+    dynamic var coordinate: CLLocationCoordinate2D
+    init(_ c: CLLocationCoordinate2D) { coordinate = c }
+}
+
+/// 双模式回放引擎：
+/// - 动画：CADisplayLink 逐帧，蓝线按里程平滑生长 + 小车插值滑行
+/// - 播放：Timer 按真实时间轴逐点步进（x1/x2/x4/x8）
+final class ReplayEngine: NSObject, ObservableObject, MKMapViewDelegate {
+    @Published var info = ""
+    @Published var playing = false
+    @Published var animating = false
+    @Published var mult = 1
+    @Published var animDur = 10
+
+    private struct P {
+        let coord: CLLocationCoordinate2D
+        let t: Date?
+        let spd: Double?
+    }
+    private var pts: [P] = []
+    private var cum: [Double] = []
+    private var total: Double = 0
+
+    private weak var map: MKMapView?
+    private var fullLine: MKPolyline?
+    private var doneLine: MKPolyline?
+    private var tailLine: MKPolyline?
+    private var car: CarAnnotation?
+    private weak var carView: MKAnnotationView?
+
+    private var idx = 0
+    private var doneIdx = -1
+    private var timer: Timer?
+    private var displayLink: CADisplayLink?
+    private var animT0: CFTimeInterval = 0
+    private lazy var timeFmt: DateFormatter = {
+        let f = DateFormatter(); f.dateFormat = "HH:mm:ss"; return f
+    }()
+
+    func attach(_ map: MKMapView, track: GPXTrack) {
+        self.map = map
+        map.delegate = self
+        map.isRotateEnabled = false
+
+        pts = track.points.map { P(coord: CLLocationCoordinate2D(latitude: $0.lat, longitude: $0.lon),
+                                   t: $0.time, spd: $0.speed) }
+        // 累计里程
+        cum = [0]
+        if pts.count > 1 {
+            for i in 1..<pts.count {
+                cum.append(cum[i-1] + hav(pts[i-1].coord, pts[i].coord))
+            }
+        }
+        total = pts.count > 1 ? cum[cum.count-1] : 0
+
+        // 全程灰线打底 + 蓝线起点 + 小车
+        let all = pts.map { $0.coord }
+        fullLine = MKPolyline(coordinates: all, count: all.count)
+        if let f = fullLine { map.addOverlay(f, level: .aboveLabels) }
+        resetLine()
+        if let c = all.first {
+            car = CarAnnotation(c)
+            if let car = car { map.addAnnotation(car) }
+        }
+        info = "\(pts.count) 点 · 全程 \(fmt(total))"
+        fitAll()
+    }
+
+    private func fitAll() {
+        guard let map = map, !pts.isEmpty else { return }
+        var rect = MKMapRect.null
+        for p in pts {
+            let mp = MKMapPoint(p.coord)
+            let pr = MKMapRect(x: mp.x - 0.5, y: mp.y - 0.5, width: 1, height: 1)
+            rect = rect.isNull ? pr : rect.union(pr)
+        }
+        if rect.width < 50 || rect.height < 50 {
+            rect = MKMapRect(x: rect.midX - 25, y: rect.midY - 25, width: 50, height: 50)
+        }
+        map.setVisibleMapRect(rect, edgePadding: UIEdgeInsets(top: 90, left: 40, bottom: 210, right: 40),
+                              animated: false)
+    }
+
+    // MARK: 线更新
+    private func resetLine() {
+        if let d = doneLine { map?.removeOverlay(d) }
+        if let t = tailLine { map?.removeOverlay(t) }
+        let first = pts.first?.coord ?? CLLocationCoordinate2D()
+        doneLine = MKPolyline(coordinates: [first], count: 1)
+        if let d = doneLine { map?.addOverlay(d, level: .aboveLabels) }
+        tailLine = nil
+        doneIdx = 0
+    }
+    private func growTo(_ i: Int) {
+        guard i > doneIdx, let map = map, !pts.isEmpty else { return }
+        if let d = doneLine { map.removeOverlay(d) }
+        if let t = tailLine { map.removeOverlay(t); tailLine = nil }
+        let cs = pts[0...min(i, pts.count-1)].map { $0.coord }
+        let line = MKPolyline(coordinates: cs, count: cs.count)
+        map.addOverlay(line, level: .aboveLabels)
+        doneLine = line
+        doneIdx = i
+    }
+    private func updateTail(i: Int, pos: CLLocationCoordinate2D) {
+        guard let map = map else { return }
+        if let t = tailLine { map.removeOverlay(t); tailLine = nil }
+        guard i > 0, i < pts.count - 1 else { return }
+        let cs = [pts[i-1].coord, pos]
+        let line = MKPolyline(coordinates: cs, count: 2)
+        map.addOverlay(line, level: .aboveLabels)
+        tailLine = line
+    }
+    private func rotateCar(i: Int) {
+        guard i > 0, i < pts.count - 1, let car = car else { return }
+        if carView == nil { carView = map?.view(for: car) }
+        let a = pts[i-1].coord, b = pts[i].coord
+        let y = log(tan((b.latitude - a.latitude) * .pi / 360 + .pi / 4))
+        let x = (b.longitude - a.longitude) * .pi / 180
+        let deg = (atan2(x, y) * 180 / .pi + 360).truncatingRemainder(dividingBy: 360)
+        carView?.transform = CGAffineTransform(rotationAngle: CGFloat(deg) * .pi / 180)
+    }
+
+    // MARK: 工具
+    private func hav(_ a: CLLocationCoordinate2D, _ b: CLLocationCoordinate2D) -> Double {
+        let r = Double.pi / 180
+        let x = pow(sin((b.latitude - a.latitude) * r / 2), 2)
+            + cos(a.latitude * r) * cos(b.latitude * r) * pow(sin((b.longitude - a.longitude) * r / 2), 2)
+        return 6371000 * 2 * asin(sqrt(x))
+    }
+    private func idxAtDist(_ d: Double) -> Int {
+        var lo = 0, hi = cum.count - 1
+        while lo < hi {
+            let m = (lo + hi) / 2
+            if cum[m] < d { lo = m + 1 } else { hi = m }
+        }
+        return lo
+    }
+    private func fmt(_ m: Double) -> String {
+        m >= 1000 ? String(format: "%.1f km", m/1000) : String(format: "%.0f m", m)
+    }
+    private func timeStr(_ i: Int) -> String {
+        guard i >= 0, i < pts.count, let t = pts[i].t else { return "" }
+        return " · " + timeFmt.string(from: t)
+    }
+    private func segMs(_ i: Int) -> Double {
+        if i + 1 < pts.count, let t0 = pts[i].t, let t1 = pts[i+1].t {
+            return max(t1.timeIntervalSince(t0) * 1000, 200)
+        }
+        return 1000
+    }
+    private func playInfo() {
+        let d = idx < cum.count ? cum[idx] : 0
+        var s = "点 \(idx+1)/\(pts.count) · \(fmt(d))"
+        if let spd = pts[min(idx, pts.count-1)].spd { s += " · \(Int(spd*3.6)) km/h" }
+        s += timeStr(idx)
+        info = s
+    }
+
+    // MARK: 播放（真实时间轴）
+    func togglePlay() {
+        playing ? pause() : play()
+    }
+    private func play() {
+        if animating { stopAnim(); resetLine(); idx = 0 }
+        playing = true
+        schedule()
+    }
+    private func pause() {
+        playing = false
+        timer?.invalidate(); timer = nil
+    }
+    private func schedule() {
+        timer?.invalidate()
+        guard playing, idx < pts.count else { return }
+        timer = Timer.scheduledTimer(withTimeInterval: segMs(idx) / 1000 / Double(mult), repeats: false) {
+            [weak self] _ in self?.step()
+        }
+    }
+    private func step() {
+        guard let map = map, !pts.isEmpty else { return }
+        if idx >= pts.count - 1 {
+            pause(); idx = 0
+            car?.coordinate = pts[0].coord
+            resetLine(); playInfo()
+            return
+        }
+        idx += 1
+        car?.coordinate = pts[idx].coord
+        growTo(idx)
+        rotateCar(i: idx)
+        playInfo()
+        schedule()
+    }
+    func setMult(_ x: Int) {
+        mult = x
+        if playing { schedule() }
+    }
+
+    // MARK: 动画（线绘平滑生长）
+    func toggleAnim() {
+        animating ? stopAnim() : startAnim()
+    }
+    private func startAnim() {
+        pause()
+        idx = 0; resetLine()
+        car?.coordinate = pts.first?.coord ?? CLLocationCoordinate2D()
+        animating = true
+        animT0 = 0
+        displayLink?.invalidate()
+        displayLink = CADisplayLink(target: self, selector: #selector(animFrame))
+        displayLink?.add(to: .main, forMode: .common)
+    }
+    func stopAnim() {
+        animating = false
+        displayLink?.invalidate(); displayLink = nil
+        if let t = tailLine { map?.removeOverlay(t); tailLine = nil }
+    }
+    func setDur(_ d: Int) {
+        animDur = d
+        if animating { stopAnim(); startAnim() }   // 换时长重放
+    }
+    @objc private func animFrame() {
+        guard animating, let map = map, !pts.isEmpty else { return }
+        if animT0 == 0 { animT0 = CACurrentMediaTime() }
+        let frac = min((CACurrentMediaTime() - animT0) / Double(animDur), 1)
+        let target = frac * max(total, 1e-9)
+        let i = idxAtDist(target)
+        var coord: CLLocationCoordinate2D
+        if i <= 0 {
+            coord = pts[0].coord
+        } else if i >= pts.count - 1 {
+            coord = pts[pts.count-1].coord
+        } else {
+            let t = (target - cum[i-1]) / max(cum[i] - cum[i-1], 1e-9)
+            let a = pts[i-1].coord, b = pts[i].coord
+            coord = CLLocationCoordinate2D(latitude: a.latitude + (b.latitude - a.latitude) * t,
+                                           longitude: a.longitude + (b.longitude - a.longitude) * t)
+        }
+        growTo(min(i, pts.count - 1))
+        updateTail(i: i, pos: coord)
+        car?.coordinate = coord
+        rotateCar(i: i)
+        info = "动画 \(Int(frac*100))% · \(fmt(target)) / \(fmt(total))" + timeStr(min(i, pts.count-1))
+        if frac >= 1 {
+            stopAnim()
+            growTo(pts.count - 1)
+            car?.coordinate = pts[pts.count-1].coord
+            info = "动画完成 · 全程 \(fmt(total))"
+        }
+    }
+
+    // MARK: MKMapViewDelegate
+    func mapView(_ mapView: MKMapView, rendererFor overlay: MKOverlay) -> MKOverlayRenderer {
+        guard let line = overlay as? MKPolyline else {
+            return MKOverlayRenderer(overlay: overlay)
+        }
+        let r = MKPolylineRenderer(polyline: line)
+        if line === fullLine {
+            r.strokeColor = kGray; r.lineWidth = 5; r.alpha = 0.65
+        } else {
+            r.strokeColor = kBlue; r.lineWidth = 6; r.alpha = 0.95
+        }
+        return r
+    }
+    func mapView(_ mapView: MKMapView, viewFor annotation: MKAnnotation) -> MKAnnotationView? {
+        guard annotation is CarAnnotation else { return nil }
+        let v = MKAnnotationView(annotation: annotation, reuseIdentifier: "car")
+        v.frame = CGRect(x: 0, y: 0, width: 22, height: 22)
+        v.layer.cornerRadius = 11
+        v.backgroundColor = kBlue
+        v.layer.borderColor = UIColor.white.cgColor
+        v.layer.borderWidth = 3
+        v.layer.shadowColor = kBlue.cgColor
+        v.layer.shadowOpacity = 0.5
+        v.layer.shadowRadius = 4
+        v.displayPriority = .defaultHigh
+        return v
+    }
+}
+
+/// MKMapView 宿主
+struct MapViewHost: UIViewRepresentable {
+    @ObservedObject var engine: ReplayEngine
     let track: GPXTrack
 
-    func makeUIView(context: Context) -> WKWebView {
-        let w = WKWebView()
-        // 落成临时文件再 loadFileURL：nil baseURL 的 loadHTMLString 会禁 localStorage，
-        // 高德 JS loader 在那种环境下起不来
-        let html = Self.html(for: track)
-        let dir = FileManager.default.temporaryDirectory
-        let f = dir.appendingPathComponent("replay_\(Int.random(in: 0..<1_000_000)).html")
-        if let d = html.data(using: .utf8) { try? d.write(to: f) }
-        w.loadFileURL(f, allowingReadAccessTo: dir)
-        return w
+    func makeUIView(context: Context) -> MKMapView {
+        let m = MKMapView()
+        m.showsCompass = true
+        m.showsScale = true
+        engine.attach(m, track: track)
+        return m
     }
-    func updateUIView(_: WKWebView, context: Context) {}
+    func updateUIView(_: MKMapView, context: Context) {}
+}
 
-    // MARK: 回放 HTML（高德 JS API 2.0，GCJ02 零偏移，带自诊断浮层）
-    static func html(for t: GPXTrack) -> String {
-        let cfg = AppConfig.shared
-        let key = cfg.mapJSKey
-        // 安全密钥进 JS 字符串前做基础转义
-        let sec = cfg.securityJsCode
-            .replacingOccurrences(of: "\\", with: "\\\\")
-            .replacingOccurrences(of: "'", with: "\\'")
-        let pts: [[String: Any]] = t.points.map { p in
-            var d: [String: Any] = ["lng": p.lon, "lat": p.lat]
-            if let ti = p.time { d["t"] = Int(ti.timeIntervalSince1970 * 1000) }
-            if let s = p.speed { d["spd"] = s }
-            return d
-        }
-        let json = (try? JSONSerialization.data(withJSONObject: pts)).flatMap {
-            String(data: $0, encoding: .utf8)
-        } ?? "[]"
-        let hasTime = pts.first?["t"] != nil && pts.count > 1 && pts[1]["t"] != nil
-        return """
-        <!DOCTYPE html><html><head><meta charset="utf-8">
-        <meta name="viewport" content="width=device-width,initial-scale=1,user-scalable=no">
-        <script>
-        window._AMapSecurityConfig = { securityJsCode: '\(sec)' };
-        </script>
-        <script src="https://webapi.amap.com/maps?v=2.0&key=\(key)"></script>
-        <style>
-        html,body,#map{height:100%;margin:0} body{font-family:-apple-system,sans-serif}
-        #dbg{position:fixed;top:8px;left:8px;right:8px;z-index:999;max-height:40%;
-             overflow:hidden;background:rgba(255,235,235,.95);color:#b00;font-size:11px;
-             padding:6px 8px;border-radius:8px;white-space:pre-wrap;word-break:break-all;
-             box-shadow:0 1px 6px rgba(0,0,0,.2)}
-        #hud{position:fixed;left:8px;right:8px;bottom:8px;background:rgba(255,255,255,.92);
-             border-radius:12px;padding:10px 12px;box-shadow:0 2px 12px rgba(0,0,0,.18)}
-        .row{display:flex;align-items:center;gap:8px}
-        button{border:none;border-radius:8px;padding:6px 14px;font-size:14px;
-               background:#1677ff;color:#fff}
-        .spd,.dur{background:#eee;color:#333;padding:4px 10px;border-radius:6px;font-size:13px;cursor:pointer}
-        .spd.on,.dur.on{background:#1677ff;color:#fff}
-        .dur.on{background:#ff7d1a}
-        #anim{background:#ff7d1a}
-        #info{font-size:12px;color:#555;margin-top:6px}
-        </style></head><body><div id="map"></div><div id="dbg"></div><div id="hud">
-        <div class="row">
-          <button id="btn">播放</button>
-          <button id="anim">动画</button>
-          <span class="spd on" data-x="1">x1</span>
-          <span class="spd" data-x="2">x2</span>
-          <span class="spd" data-x="4">x4</span>
-          <span class="spd" data-x="8">x8</span>
-        </div>
-        <div class="row" style="margin-top:6px">
-          <span style="font-size:12px;color:#666">动画时长</span>
-          <span class="dur on" data-d="10">10s</span>
-          <span class="dur" data-d="20">20s</span>
-          <span class="dur" data-d="40">40s</span>
-          <span class="dur" data-d="90">90s</span>
-        </div>
-        <div id="info"></div></div>
-        <script>
-        const dbg = document.getElementById('dbg');
-        let hasErr = false;
-        function dmsg(m){ hasErr = true; dbg.style.display='block';
-          dbg.textContent = (dbg.textContent + '\\n' + m).slice(-600); }
-        window.onerror = (m,s,l)=>{ dmsg('JS错误: ' + m + ' (行' + l + ')'); };
-        window.addEventListener('unhandledrejection', e => dmsg('Promise: ' + e.reason));
-        const PTS = \(json);
-        const HAST = \(hasTime ? "true" : "false");
-        dbg.textContent = '加载中… ' + PTS.length + ' 点' + (HAST ? ' · 含时间轴' : ' · 无时间(1秒/点)') + ' · Key=' + '\(key.prefix(6))…';
-        dbg.style.display = 'block';
-        let mapInited = false;
-        function startMap(){
-          if (mapInited || typeof AMap === 'undefined') return;
-          mapInited = true;
-          dbg.textContent = '高德JS就绪，初始化地图…';
-        let map = new AMap.Map('map', {zoom:14});
-        map.on('error', e => dmsg('地图错误: ' + (e && e.info ? e.info : JSON.stringify(e))));
-        map.on('complete', () => { if (!hasErr) setTimeout(()=>{ dbg.style.display='none'; }, 2500);
-                                   else dbg.textContent += '\\n(地图已渲染完成，报错可能不影响回放)'; });
-        const path = PTS.map(p => new AMap.LngLat(p.lng, p.lat));
-        const line = new AMap.Polyline({path, strokeColor:'#b9c6d8', strokeWeight:5,
-            strokeOpacity:.65, lineJoin:'round'});          // 全程灰线打底
-        map.add(line);
-        map.setFitView([line], false, [60,60,140,60]);
-        const done = new AMap.Polyline({path:[path[0]], strokeColor:'#1677ff', strokeWeight:6,
-            strokeOpacity:.95, showDir:true, lineJoin:'round'});   // 已走过的蓝线
-        map.add(done);
-        const tail = new AMap.Polyline({path:[], strokeColor:'#1677ff', strokeWeight:6,
-            strokeOpacity:.95, lineJoin:'round'});          // 动画中当前段的平滑尾巴
-        map.add(tail);
-        const car = new AMap.Marker({map, position: path[0], content:
-          '<div style="width:22px;height:22px;background:#1677ff;border-radius:50%;'+
-          'border:3px solid #fff;box-shadow:0 0 8px rgba(22,119,255,.6)"></div>', anchor:'center'});
-        let idx = 0, mult = 1, timer = null, playing = false;
-        let doneIdx = 0;                       // 蓝线已画到的点下标
+/// 回放页：地图 + HUD
+struct ReplayPlayer: View {
+    let track: GPXTrack
+    @StateObject private var engine = ReplayEngine()
 
-        function segMs(i){                       // 相邻两点间的真实毫秒
-          if (HAST && PTS[i+1] && PTS[i].t) return Math.max(PTS[i+1].t - PTS[i].t, 200);
-          return 1000;
+    var body: some View {
+        ZStack(alignment: .bottom) {
+            MapViewHost(engine: engine, track: track).ignoresSafeArea(edges: .bottom)
+            hud.padding(.bottom, 10).padding(.horizontal, 8)
         }
-        function growTo(i){                      // 蓝线长到第 i 个点
-          if (i > doneIdx) { done.setPath(path.slice(0, Math.min(i+1, PTS.length))); doneIdx = i; }
-        }
-        function resetLine(){ done.setPath([path[0]]); tail.setPath([]); doneIdx = 0; }
-        function step(){
-          if (idx >= PTS.length - 1) { pause(); idx = 0; car.setPosition(path[0]); resetLine(); update(); return; }
-          idx++;
-          car.setPosition(path[idx]);
-          growTo(idx);
-          update();
-          schedule();
-        }
-        function schedule(){
-          clearTimeout(timer);
-          timer = setTimeout(step, segMs(idx) / mult);
-        }
-        function update(){
-          const d = Math.round(dist(0, idx));
-          const el = document.getElementById('info');
-          el.textContent = `点 ${idx+1}/${PTS.length} · ${fmt(d)} ` +
-            (PTS[idx].spd !== undefined ? `· ${(PTS[idx].spd*3.6).toFixed(0)} km/h` : '') +
-            (PTS[idx].t ? `· ${new Date(PTS[idx].t).toLocaleTimeString()}` : '');
-          car.setAngle && HAST && idx < PTS.length-1 &&
-            car.setAngle(bearing(PTS[idx], PTS[idx+1]));
-        }
-        function play(){
-          if (animating) { stopAnim(false); resetLine(); idx = 0; }   // 从动画切回时间轴播放
-          playing = true; document.getElementById('btn').textContent='暂停'; schedule();
-        }
-        function pause(){ playing = false; clearTimeout(timer); document.getElementById('btn').textContent='播放'; }
-        document.getElementById('btn').onclick = () => playing ? pause() : play();
-        document.querySelectorAll('.spd').forEach(el => el.onclick = () => {
-          mult = +el.dataset.x;
-          document.querySelectorAll('.spd').forEach(e => e.classList.remove('on'));
-          el.classList.add('on');
-          if (playing) schedule();
-        });
+    }
 
-        // ---------- 线绘动画：起点到终点平滑长线 + 小车滑行 ----------
-        const CUM = [0];
-        for (let i = 1; i < PTS.length; i++) CUM.push(CUM[i-1] + dist(i-1, i));
-        const TOTAL = CUM[CUM.length-1] || 1;
-        let raf = null, animT0 = 0, animDur = 10, animating = false;
+    private var hud: some View {
+        VStack(spacing: 8) {
+            HStack(spacing: 8) {
+                hudButton(engine.playing ? "暂停" : "播放", bg: kBlue) { engine.togglePlay() }
+                hudButton(engine.animating ? "停止" : "动画", bg: kOrange) {
+                    engine.toggleAnim()
+                }
+                ForEach([1, 2, 4, 8], id: \.self) { x in
+                    chip("\(x)x", on: engine.mult == x, onColor: kBlue) { engine.setMult(x) }
+                }
+            }
+            HStack(spacing: 8) {
+                Text("动画时长").font(.caption).foregroundColor(.secondary)
+                ForEach([10, 20, 40, 90], id: \.self) { d in
+                    chip("\(d)s", on: engine.animDur == d, onColor: kOrange) {
+                        engine.setDur(d)
+                    }
+                }
+            }
+            Text(engine.info)
+                .font(.system(.caption2, design: .monospaced))
+                .foregroundColor(.secondary)
+        }
+        .padding(12)
+        .background(Color(.systemBackground).opacity(0.92))
+        .cornerRadius(12)
+        .shadow(radius: 4)
+    }
 
-        function idxAtDist(d){                    // 按累计里程二分定位
-          let lo = 0, hi = CUM.length - 1;
-          while (lo < hi) { const m = (lo+hi)>>1; if (CUM[m] < d) lo = m+1; else hi = m; }
-          return lo;
+    private func hudButton(_ t: String, bg: UIColor, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Text(t).font(.footnote.weight(.medium)).foregroundColor(.white)
+                .padding(.horizontal, 14).padding(.vertical, 6)
+                .background(Color(bg)).cornerRadius(8)
         }
-        function stopAnim(hideTail){
-          animating = false;
-          if (raf) cancelAnimationFrame(raf); raf = null;
-          tail.setPath([]);
-          document.getElementById('anim').textContent = '动画';
+    }
+    private func chip(_ t: String, on: Bool, onColor: UIColor, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Text(t).font(.caption).foregroundColor(on ? .white : .primary)
+                .padding(.horizontal, 10).padding(.vertical, 5)
+                .background(on ? Color(onColor) : Color(.systemGray5)).cornerRadius(6)
         }
-        function startAnim(){
-          pause();                                // 停掉时间轴播放
-          idx = 0; resetLine();
-          car.setPosition(path[0]);
-          animating = true; animT0 = 0;
-          document.getElementById('anim').textContent = '停止';
-          raf = requestAnimationFrame(animFrame);
-        }
-        function animFrame(ts){
-          if (!animating) return;
-          if (!animT0) animT0 = ts;
-          const frac = Math.min((ts - animT0)/1000/animDur, 1);
-          const target = frac * TOTAL;
-          const i = idxAtDist(target);
-          let pos;
-          if (i <= 0) pos = path[0];
-          else if (i >= PTS.length - 1) pos = path[PTS.length-1];
-          else {
-            const t = (target - CUM[i-1]) / Math.max(CUM[i] - CUM[i-1], 1e-9);
-            const a = PTS[i-1], b = PTS[i];
-            pos = new AMap.LngLat(a.lng + (b.lng-a.lng)*t, a.lat + (b.lat-a.lat)*t);
-          }
-          growTo(Math.min(i, PTS.length-1));
-          if (i > 0 && i < PTS.length-1) tail.setPath([path[i-1], pos]); else tail.setPath([]);
-          car.setPosition(pos);
-          if (i > 0 && i < PTS.length-1) car.setAngle(bearing(PTS[i-1], PTS[i]));
-          const el = document.getElementById('info');
-          el.textContent = `动画 ${(frac*100).toFixed(0)}% · ${fmt(Math.round(target))} / ${fmt(Math.round(TOTAL))}` +
-            (PTS[Math.min(i, PTS.length-1)].t ? ` · ${new Date(PTS[Math.min(i, PTS.length-1)].t).toLocaleTimeString()}` : '');
-          if (frac >= 1) {                        // 到终点
-            stopAnim(false);
-            done.setPath(path); doneIdx = PTS.length-1;
-            car.setPosition(path[PTS.length-1]);
-            document.getElementById('info').textContent =
-              `动画完成 · 全程 ${fmt(Math.round(TOTAL))}`;
-            return;
-          }
-          raf = requestAnimationFrame(animFrame);
-        }
-        document.getElementById('anim').onclick = () => animating ? stopAnim(false) : startAnim();
-        document.querySelectorAll('.dur').forEach(el => el.onclick = () => {
-          animDur = +el.dataset.d;
-          document.querySelectorAll('.dur').forEach(e => e.classList.remove('on'));
-          el.classList.add('on');
-          if (animating) { stopAnim(false); startAnim(); }   // 换时长重放
-        });
-        function fmt(m){ return m>=1000 ? (m/1000).toFixed(1)+' km' : m+' m'; }
-        function dist(a,b){ let s=0; for(let i=a+1;i<=b;i++){
-          const p=PTS[i-1],q=PTS[i],r=Math.PI/180;
-          const dl=(q.lat-p.lat)*r,dn=(q.lng-p.lng)*r;
-          const x=Math.pow(Math.sin(dl/2),2)+Math.cos(p.lat*r)*Math.cos(q.lat*r)*Math.pow(Math.sin(dn/2),2);
-          s+=6371000*2*Math.asin(Math.sqrt(x)); } return s; }
-        function bearing(p,q){ const r=Math.PI/180,y=Math.log(Math.tan((q.lat-p.lat)*r/2+Math.PI/4));
-          const x=(q.lng-p.lng)*r; return (Math.atan2(x,y)*180/Math.PI+360)%360; }
-        update();
-        }
-        // ---- 高德JS加载重试：静态 script 失败后动态补拉 3 次 ----
-        function tryLoad(n){
-          if (typeof AMap !== 'undefined') { startMap(); return; }
-          if (n <= 0) {
-            dmsg('高德JS重试3次仍未加载。请确认：① 手机能打开其他网页；② Key 类型是 Web端(JS API)。点右上角齿轮可换 Key。Key前6位=' + '\(key.prefix(6))');
-            return;
-          }
-          dbg.textContent = '高德JS未就绪，' + (4-n) + '/3 次重试中…';
-          dbg.style.display = 'block';
-          const s = document.createElement('script');
-          s.src = 'https://webapi.amap.com/maps?v=2.0&key=' + '\(key)' + '&t=' + Date.now();
-          s.onload = () => setTimeout(() => tryLoad(0), 300);
-          s.onerror = () => { setTimeout(() => tryLoad(n-1), 2000); };
-          document.head.appendChild(s);
-        }
-        if (typeof AMap !== 'undefined') { startMap(); }
-        else { setTimeout(() => tryLoad(3), 1500); }   // 给首次静态加载留 1.5s 余地再探
-        </script></body></html>
-        """
     }
 }
