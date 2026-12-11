@@ -326,9 +326,11 @@ struct ReplayWebView: UIViewRepresentable {
         const HAST = \(hasTime ? "true" : "false");
         dbg.textContent = '加载中… ' + PTS.length + ' 点' + (HAST ? ' · 含时间轴' : ' · 无时间(1秒/点)') + ' · Key=' + '\(key.prefix(6))…';
         dbg.style.display = 'block';
-        if (typeof AMap === 'undefined') {
-          dmsg('高德JS未加载：检查手机网络，或 Key 类型不是 Web端(JS API)。Key前6位=' + '\(key.prefix(6))');
-        } else {
+        let mapInited = false;
+        function startMap(){
+          if (mapInited || typeof AMap === 'undefined') return;
+          mapInited = true;
+          dbg.textContent = '高德JS就绪，初始化地图…';
         let map = new AMap.Map('map', {zoom:14});
         map.on('error', e => dmsg('地图错误: ' + (e && e.info ? e.info : JSON.stringify(e))));
         map.on('complete', () => { if (!hasErr) setTimeout(()=>{ dbg.style.display='none'; }, 2500);
@@ -465,6 +467,23 @@ struct ReplayWebView: UIViewRepresentable {
           const x=(q.lng-p.lng)*r; return (Math.atan2(x,y)*180/Math.PI+360)%360; }
         update();
         }
+        // ---- 高德JS加载重试：静态 script 失败后动态补拉 3 次 ----
+        function tryLoad(n){
+          if (typeof AMap !== 'undefined') { startMap(); return; }
+          if (n <= 0) {
+            dmsg('高德JS重试3次仍未加载。请确认：① 手机能打开其他网页；② Key 类型是 Web端(JS API)。点右上角齿轮可换 Key。Key前6位=' + '\(key.prefix(6))');
+            return;
+          }
+          dbg.textContent = '高德JS未就绪，' + (4-n) + '/3 次重试中…';
+          dbg.style.display = 'block';
+          const s = document.createElement('script');
+          s.src = 'https://webapi.amap.com/maps?v=2.0&key=' + '\(key)' + '&t=' + Date.now();
+          s.onload = () => setTimeout(() => tryLoad(0), 300);
+          s.onerror = () => { setTimeout(() => tryLoad(n-1), 2000); };
+          document.head.appendChild(s);
+        }
+        if (typeof AMap !== 'undefined') { startMap(); }
+        else { setTimeout(() => tryLoad(3), 1500); }   // 给首次静态加载留 1.5s 余地再探
         </script></body></html>
         """
     }
