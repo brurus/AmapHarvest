@@ -128,31 +128,82 @@ enum GPXImporter {
     }
 
     static func parse(url: URL) -> ParseResult {
+        let r = parseAll(url: url)
+        return ParseResult(track: r.tracks.first, diagnostic: r.diagnostic)
+    }
+
+    /// 多轨迹解析：每个 <trk> 一条轨迹（支持 707 条合装的大文件）
+    static func parseAll(url: URL) -> (tracks: [GPXTrack], diagnostic: String) {
         guard let data = try? Data(contentsOf: url), !data.isEmpty else {
-            return ParseResult(track: nil, diagnostic: "无法读取文件：\(url.lastPathComponent)")
+            return ([], "无法读取文件：\(url.lastPathComponent)")
         }
-        let name = url.deletingPathExtension().lastPathComponent
+        let fallbackName = url.deletingPathExtension().lastPathComponent
+        let bytes = data.count
+        guard let text = String(data: data, encoding: .utf8) else {
+            return ([], "文件 \(bytes) 字节 · 非 UTF-8 文本")
+        }
+
+        // ---- 按 <trk> 块切分 ----
+        var tracks: [GPXTrack] = []
+        let trkRe = try! NSRegularExpression(pattern: "<trk\\b[^>]*>([\\s\\S]*?)</trk>")
+        let ns = text as NSString
+        for m in trkRe.matches(in: text, range: NSRange(text.startIndex..., in: text)) {
+            let block = ns.substring(with: m.range(at: 1))
+            let pts = scanPoints(block)
+            guard !pts.isEmpty else { continue }
+            let nm = firstTagContent(block, "name") ?? ""
+            tracks.append(GPXTrack(name: nm.isEmpty ? fallbackName : nm, points: pts))
+        }
+        if !tracks.isEmpty {
+            let total = tracks.reduce(0) { $0 + $1.points.count }
+            return (tracks, "GPX · \(bytes) 字节 · \(tracks.count) 条轨迹 · 共 \(total) 个点")
+        }
+
+        // ---- 兜底：无 <trk> 结构，全文扫点当单轨迹 ----
         let headText = String(data: data.prefix(2048), encoding: .utf8) ?? ""
         let lower = headText.lowercased()
-        let bytes = data.count
-
-        // ---- 按文件头嗅探格式 ----
         if lower.contains("<kml") || (url.pathExtension.lowercased() == "kml" && lower.contains("<")) {
-            return parseKML(data, name: name, bytes: bytes)
+            let r = parseKML(data, name: fallbackName, bytes: bytes)
+            return (r.track.map { [$0] } ?? [], r.diagnostic)
         }
-        if lower.contains("<gpx") || lower.contains("trkpt") {
-            return parseGPX(data, name: name, bytes: bytes)
+        let pts = scanPoints(text)
+        if !pts.isEmpty {
+            let nm = firstTagContent(text, "name") ?? ""
+            return ([GPXTrack(name: nm.isEmpty ? fallbackName : nm, points: pts)],
+                    "GPX · \(bytes) 字节 · 正则扫出 \(pts.count) 个点（单轨迹）")
         }
         let trimmed = headText.trimmingCharacters(in: .whitespacesAndNewlines)
         if trimmed.hasPrefix("{") || trimmed.hasPrefix("[") {
-            return parseJSONFile(data, name: name, bytes: bytes)
+            let r = parseJSONFile(data, name: fallbackName, bytes: bytes)
+            return (r.track.map { [$0] } ?? [], r.diagnostic)
         }
         if lower.contains("<html") || lower.contains("<!doctype") {
-            return ParseResult(track: nil,
-                diagnostic: "文件 \(bytes) 字节\n内容是 HTML 网页，不是轨迹文件（多半下载时被重定向到登录页了）\n文件头: \(snip(headText))")
+            return ([], "文件 \(bytes) 字节\n内容是 HTML 网页，不是轨迹文件\n文件头: \(snip(headText))")
         }
-        // 兜底：当 CSV / 纯文本坐标试一次
-        return parseCSV(data, name: name, bytes: bytes)
+        let r = parseCSV(data, name: fallbackName, bytes: bytes)
+        return (r.track.map { [$0] } ?? [], r.diagnostic)
+    }
+
+    /// 块内扫 trkpt/rtept/wpt（自闭合与带正文混排、属性乱序、time/speed 提取）
+    static func scanPoints(_ text: String) -> [GPXPoint] {
+        var pts: [GPXPoint] = []
+        let tagRe = try! NSRegularExpression(pattern:
+            "<(?:trkpt|rtept|wpt)\\b([^>]*?)/>|<(trkpt|rtept|wpt)\\b([^>]*?)>([\\s\\S]*?)</\\2>")
+        let ns = text as NSString
+        for m in tagRe.matches(in: text, range: NSRange(text.startIndex..., in: text)) {
+            let isSelfClosing = m.range(at: 1).location != NSNotFound
+            let attrStr = ns.substring(with: isSelfClosing ? m.range(at: 1) : m.range(at: 3))
+            let la = attrNum(attrStr, "lat"), lo = attrNum(attrStr, "lon")
+            guard la != 0 || lo != 0 else { continue }
+            var pt = GPXPoint(lat: la, lon: lo)
+            if !isSelfClosing {
+                let body = ns.substring(with: m.range(at: 4))
+                if let t = innerTag(body, "time").flatMap(isoDate) { pt.time = t }
+                if let s = innerTag(body, "speed").flatMap({ Double($0) }) { pt.speed = s }
+            }
+            pts.append(pt)
+        }
+        return pts
     }
 
     // MARK: GPX
