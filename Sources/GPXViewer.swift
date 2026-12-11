@@ -139,19 +139,35 @@ struct DocumentPicker: UIViewControllerRepresentable {
     }
 }
 
-// MARK: - 回放播放器（内嵌高德 JS API 地图）
+// MARK: - 回放播放器（内嵌高德 JS API 地图，支持多轨迹文件）
 
 struct GPXPlayerView: View {
     let url: URL
     @Environment(\.dismiss) private var dismiss
-    @State private var track: GPXTrack?
+    @State private var tracks: [GPXTrack] = []
+    @State private var selected: GPXTrack?
+    @State private var loading = true
     @State private var diag: String = ""
+    @State private var query = ""
+
+    private var filtered: [GPXTrack] {
+        query.isEmpty ? tracks : tracks.filter {
+            $0.name.localizedCaseInsensitiveContains(query)
+        }
+    }
 
     var body: some View {
         VStack(spacing: 0) {
-            if let t = track {
-                ReplayWebView(track: t).ignoresSafeArea(edges: .bottom)
-            } else {
+            if loading {
+                VStack(spacing: 10) {
+                    ProgressView()
+                    Text("解析中…").font(.footnote).foregroundColor(.secondary)
+                }.frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else if let t = selected {
+                ReplayWebView(track: t).ignoresSafeArea(edges: .bottom).id(t.name + "#\(t.points.count)")
+            } else if tracks.count == 1 {
+                ReplayWebView(track: tracks[0]).ignoresSafeArea(edges: .bottom).id(tracks[0].name)
+            } else if tracks.isEmpty {
                 VStack(spacing: 8) {
                     Image(systemName: "exclamationmark.triangle").font(.system(size: 40)).foregroundColor(.orange)
                     Text("解析失败：无法识别的轨迹格式").font(.footnote)
@@ -159,25 +175,68 @@ struct GPXPlayerView: View {
                         .foregroundColor(.secondary).multilineTextAlignment(.center)
                         .padding(.horizontal, 16)
                 }
+            } else {
+                // 多轨迹选择列表
+                VStack(spacing: 0) {
+                    HStack {
+                        Image(systemName: "magnifyingglass").foregroundColor(.secondary)
+                        TextField("搜索：日期 / 地名", text: $query)
+                            .textFieldStyle(.plain)
+                        if !query.isEmpty {
+                            Button { query = "" } label: { Image(systemName: "xmark.circle.fill").foregroundColor(.secondary) }
+                        }
+                    }
+                    .padding(10)
+                    .background(Color(.systemGray6))
+                    .cornerRadius(10)
+                    .padding(.horizontal, 12)
+                    .padding(.top, 8)
+                    Text(diag).font(.caption2).foregroundColor(.secondary).padding(.top, 6)
+                    List(filtered, id: \.name) { t in
+                        Button { selected = t } label: {
+                            HStack {
+                                Image(systemName: "route").foregroundColor(.blue)
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text(t.name).font(.subheadline).lineLimit(2)
+                                    Text("\(t.points.count) 点 · \(String(format: "%.1f", t.distance/1000)) km")
+                                        .font(.caption2).foregroundColor(.secondary)
+                                }
+                                Spacer()
+                                Image(systemName: "play.circle").foregroundColor(.blue)
+                            }
+                        }
+                    }
+                    .listStyle(.plain)
+                }
             }
         }
-        .navigationTitle(track?.name ?? "轨迹")
+        .navigationTitle(selected?.name ?? (tracks.count > 1 ? "共 \(tracks.count) 条轨迹" : (tracks.first?.name ?? "轨迹")))
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
             ToolbarItem(placement: .navigationBarLeading) {
-                Button("关闭") { dismiss() }
+                if selected != nil {
+                    Button("返回列表") { selected = nil }
+                } else {
+                    Button("关闭") { dismiss() }
+                }
             }
             ToolbarItem(placement: .navigationBarTrailing) {
-                if let t = track {
+                if let t = selected {
                     Text("\(t.points.count) 点 · \(String(format: "%.1f", t.distance/1000)) km")
                         .font(.caption2).foregroundColor(.secondary)
                 }
             }
         }
         .onAppear {
-            let r = GPXImporter.parse(url: url)
-            track = r.track
-            diag = r.diagnostic
+            let u = url
+            Task.detached(priority: .userInitiated) {
+                let r = GPXImporter.parseAll(url: u)
+                await MainActor.run {
+                    tracks = r.tracks
+                    diag = r.diagnostic
+                    loading = false
+                }
+            }
         }
     }
 }
