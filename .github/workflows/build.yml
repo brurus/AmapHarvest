@@ -17,6 +17,12 @@ jobs:
       - name: 生成 Xcode 工程
         run: brew install xcodegen && xcodegen generate
 
+      - name: 解析 SPM 依赖（MapLibre）
+        run: |
+          xcodebuild -project AmapHarvest.xcodeproj \
+            -scheme AmapHarvest \
+            -resolvePackageDependencies 2>&1 | tail -20
+
       - name: Archive（无签名，兼容免费安装）
         run: |
           set -o pipefail
