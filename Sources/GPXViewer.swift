@@ -475,7 +475,7 @@ enum ReplayStyles {
              }},
             {"id":"route-ghost","type":"line","source":"route-full",
              "layout":{"line-cap":"round","line-join":"round"},
-             "paint":{"line-color":"\(tcase)","line-opacity":\(bw),"line-width":3,"line-dasharray":[1.2,1.6]}},
+             "paint":{"line-color":"\(tcase)","line-opacity":\(bw),"line-width":3}},
             \(traceLayers)
             {"id":"flow-line","type":"line","source":"flow",
              "layout":{"line-cap":"round","line-join":"round"},
@@ -588,6 +588,8 @@ final class ReplayEngine: NSObject, ObservableObject, MLNMapViewDelegate {
     @Published var mult = 1
     @Published var animDur = 10
     @Published var styleName = "cyan"
+    @Published var followSystem = true
+    private var systemIsDark = false
     var currentTheme: ReplayTheme { ReplayStyles.theme(styleName) }
 
     private struct P {
@@ -652,8 +654,9 @@ final class ReplayEngine: NSObject, ObservableObject, MLNMapViewDelegate {
         baseBearing = calcBaseBearing()
 
         idx = 0
-        doneIdx = 0
-        lastCarCoord = pts.first?.coord ?? CLLocationCoordinate2D()
+        // 静态默认展示全程实线轨迹；点动画时 resetAll 归零重新生长
+        doneIdx = pts.count > 1 ? pts.count - 1 : 0
+        lastCarCoord = pts.last?.coord ?? CLLocationCoordinate2D()
         info = "\(pts.count) 点 · 全程 \(fmt(total))"
         didInitialFit = false
         map.styleURL = ReplayStyles.url(styleName)   // 加载完成后 didFinishLoading 里绑定数据 + 首次 fit
@@ -719,7 +722,10 @@ final class ReplayEngine: NSObject, ObservableObject, MLNMapViewDelegate {
     private func doneShape() -> MLNShape? {
         guard doneIdx >= 1, pts.count > 1 else { return nil }
         var cs = Array(pts[0...min(doneIdx, pts.count-1)].map { $0.coord })
-        cs.append(lastCarCoord)
+        // 仅当车头偏离已画末端时才补一段，避免静态全程时把车头(终点)再接一次
+        if let tail = cs.last, tail.latitude != lastCarCoord.latitude || tail.longitude != lastCarCoord.longitude {
+            cs.append(lastCarCoord)
+        }
         return MLNPolylineFeature(coordinates: cs, count: UInt(cs.count))
     }
     private func carFeature() -> MLNShape {
@@ -906,6 +912,8 @@ final class ReplayEngine: NSObject, ObservableObject, MLNMapViewDelegate {
     }
     private func play() {
         if animating { stopAnim(); resetAll() }
+        // 静态全程态（刚进入、idx 仍在起点但 doneIdx 为全程）从头播放前先归零，避免闪跳
+        else if idx == 0 && doneIdx >= pts.count - 1 { resetAll() }
         playing = true
         schedule()
     }
@@ -976,6 +984,17 @@ final class ReplayEngine: NSObject, ObservableObject, MLNMapViewDelegate {
         styleName = name
         map?.styleURL = ReplayStyles.url(name)     // didFinishLoading 里自动重建图层
     }
+    /// 系统深浅模式变化：跟随开启时切到对应默认主题（浅色清新日间 / 深色暗夜青）
+    func applySystemMode(_ dark: Bool) {
+        systemIsDark = dark
+        guard followSystem else { return }
+        setStyle(dark ? "cyan" : "day")
+    }
+    /// 开关"跟随系统"，打开时立即应用当前系统模式
+    func setFollowSystem(_ on: Bool) {
+        followSystem = on
+        if on { setStyle(systemIsDark ? "cyan" : "day") }
+    }
     @objc private func animFrame() {
         guard animating, !pts.isEmpty else { return }
         if animT0 == 0 { animT0 = CACurrentMediaTime() }
@@ -1015,8 +1034,11 @@ final class ReplayEngine: NSObject, ObservableObject, MLNMapViewDelegate {
             let followBearing = baseBearing + wrap180(camHeading - baseBearing) * 0.75
             let cruiseBearing = baseBearing - 35 + wrap180(followBearing - (baseBearing-35)) * introK
             let bearing = cruiseBearing + wrap180(baseBearing - cruiseBearing) * pullK
-            let pitch = (18 + (58-18)*introK) + (32-58)*pullK
-            let zoom = (fitCameraZoom - 1 + 1*introK) + (fitCameraZoom - fitCameraZoom)*pullK
+            // 巡航拉远 + 降低俯角，避免贴地放大带来的压迫感
+            let cruisePitch = 42.0
+            let cruiseZoom = fitCameraZoom - 1.3
+            let pitch = (18 + (cruisePitch-18)*introK) + (32-cruisePitch)*pullK
+            let zoom = ((fitCameraZoom-2.0) + (cruiseZoom-(fitCameraZoom-2.0))*introK) + (fitCameraZoom-cruiseZoom)*pullK
             let cam = MLNMapCamera(lookingAtCenter: coord,
                                    acrossDistance: 0,
                                    pitch: CGFloat(pitch),
@@ -1082,6 +1104,7 @@ struct ThemePicker: View {
             LazyVGrid(columns: [GridItem(.adaptive(minimum: 100))], spacing: 10) {
                 ForEach(themes, id: \.id) { t in
                     Button {
+                        engine.followSystem = false
                         engine.setStyle(t.id)
                         dismiss()
                     } label: {
@@ -1112,6 +1135,10 @@ struct ThemePicker: View {
         NavigationView {
             ScrollView {
                 VStack(alignment: .leading, spacing: 22) {
+                    Toggle("跟随系统深浅模式", isOn: Binding(
+                        get: { engine.followSystem },
+                        set: { engine.setFollowSystem($0) }
+                    ))
                     section("浅色主题", icon: "sun.max.fill", themes: ReplayStyles.lightThemes)
                     section("深色主题", icon: "moon.fill", themes: ReplayStyles.darkThemes)
                 }
@@ -1133,12 +1160,15 @@ struct ReplayPlayer: View {
     let track: GPXTrack
     @StateObject private var engine = ReplayEngine()
     @State private var showThemes = false
+    @Environment(\.colorScheme) private var colorScheme
 
     var body: some View {
         ZStack(alignment: .bottom) {
             MapViewHost(engine: engine, track: track).ignoresSafeArea(edges: .bottom)
             hud.padding(.bottom, 10).padding(.horizontal, 8)
         }
+        .onAppear { engine.applySystemMode(colorScheme == .dark) }
+        .onChange(of: colorScheme) { scheme in engine.applySystemMode(scheme == .dark) }
         .sheet(isPresented: $showThemes) {
             ThemePicker(engine: engine)
         }
