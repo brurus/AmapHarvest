@@ -293,16 +293,26 @@ struct ReplayWebView: UIViewRepresentable {
         .row{display:flex;align-items:center;gap:8px}
         button{border:none;border-radius:8px;padding:6px 14px;font-size:14px;
                background:#1677ff;color:#fff}
-        .spd{background:#eee;color:#333;padding:4px 10px;border-radius:6px;font-size:13px}
-        .spd.on{background:#1677ff;color:#fff}
+        .spd,.dur{background:#eee;color:#333;padding:4px 10px;border-radius:6px;font-size:13px;cursor:pointer}
+        .spd.on,.dur.on{background:#1677ff;color:#fff}
+        .dur.on{background:#ff7d1a}
+        #anim{background:#ff7d1a}
         #info{font-size:12px;color:#555;margin-top:6px}
         </style></head><body><div id="map"></div><div id="dbg"></div><div id="hud">
         <div class="row">
           <button id="btn">播放</button>
+          <button id="anim">动画</button>
           <span class="spd on" data-x="1">x1</span>
           <span class="spd" data-x="2">x2</span>
           <span class="spd" data-x="4">x4</span>
           <span class="spd" data-x="8">x8</span>
+        </div>
+        <div class="row" style="margin-top:6px">
+          <span style="font-size:12px;color:#666">动画时长</span>
+          <span class="dur on" data-d="10">10s</span>
+          <span class="dur" data-d="20">20s</span>
+          <span class="dur" data-d="40">40s</span>
+          <span class="dur" data-d="90">90s</span>
         </div>
         <div id="info"></div></div>
         <script>
@@ -324,23 +334,35 @@ struct ReplayWebView: UIViewRepresentable {
         map.on('complete', () => { if (!hasErr) setTimeout(()=>{ dbg.style.display='none'; }, 2500);
                                    else dbg.textContent += '\\n(地图已渲染完成，报错可能不影响回放)'; });
         const path = PTS.map(p => new AMap.LngLat(p.lng, p.lat));
-        const line = new AMap.Polyline({path, strokeColor:'#1677ff', strokeWeight:6,
-            strokeOpacity:.9, showDir:true, lineJoin:'round'});
+        const line = new AMap.Polyline({path, strokeColor:'#b9c6d8', strokeWeight:5,
+            strokeOpacity:.65, lineJoin:'round'});          // 全程灰线打底
         map.add(line);
         map.setFitView([line], false, [60,60,140,60]);
+        const done = new AMap.Polyline({path:[path[0]], strokeColor:'#1677ff', strokeWeight:6,
+            strokeOpacity:.95, showDir:true, lineJoin:'round'});   // 已走过的蓝线
+        map.add(done);
+        const tail = new AMap.Polyline({path:[], strokeColor:'#1677ff', strokeWeight:6,
+            strokeOpacity:.95, lineJoin:'round'});          // 动画中当前段的平滑尾巴
+        map.add(tail);
         const car = new AMap.Marker({map, position: path[0], content:
           '<div style="width:22px;height:22px;background:#1677ff;border-radius:50%;'+
           'border:3px solid #fff;box-shadow:0 0 8px rgba(22,119,255,.6)"></div>', anchor:'center'});
         let idx = 0, mult = 1, timer = null, playing = false;
+        let doneIdx = 0;                       // 蓝线已画到的点下标
 
         function segMs(i){                       // 相邻两点间的真实毫秒
           if (HAST && PTS[i+1] && PTS[i].t) return Math.max(PTS[i+1].t - PTS[i].t, 200);
           return 1000;
         }
+        function growTo(i){                      // 蓝线长到第 i 个点
+          if (i > doneIdx) { done.setPath(path.slice(0, Math.min(i+1, PTS.length))); doneIdx = i; }
+        }
+        function resetLine(){ done.setPath([path[0]]); tail.setPath([]); doneIdx = 0; }
         function step(){
-          if (idx >= PTS.length - 1) { pause(); idx = 0; car.setPosition(path[0]); update(); return; }
+          if (idx >= PTS.length - 1) { pause(); idx = 0; car.setPosition(path[0]); resetLine(); update(); return; }
           idx++;
           car.setPosition(path[idx]);
+          growTo(idx);
           update();
           schedule();
         }
@@ -357,7 +379,10 @@ struct ReplayWebView: UIViewRepresentable {
           car.setAngle && HAST && idx < PTS.length-1 &&
             car.setAngle(bearing(PTS[idx], PTS[idx+1]));
         }
-        function play(){ playing = true; document.getElementById('btn').textContent='暂停'; schedule(); }
+        function play(){
+          if (animating) { stopAnim(false); resetLine(); idx = 0; }   // 从动画切回时间轴播放
+          playing = true; document.getElementById('btn').textContent='暂停'; schedule();
+        }
         function pause(){ playing = false; clearTimeout(timer); document.getElementById('btn').textContent='播放'; }
         document.getElementById('btn').onclick = () => playing ? pause() : play();
         document.querySelectorAll('.spd').forEach(el => el.onclick = () => {
@@ -365,6 +390,70 @@ struct ReplayWebView: UIViewRepresentable {
           document.querySelectorAll('.spd').forEach(e => e.classList.remove('on'));
           el.classList.add('on');
           if (playing) schedule();
+        });
+
+        // ---------- 线绘动画：起点到终点平滑长线 + 小车滑行 ----------
+        const CUM = [0];
+        for (let i = 1; i < PTS.length; i++) CUM.push(CUM[i-1] + dist(i-1, i));
+        const TOTAL = CUM[CUM.length-1] || 1;
+        let raf = null, animT0 = 0, animDur = 10, animating = false;
+
+        function idxAtDist(d){                    // 按累计里程二分定位
+          let lo = 0, hi = CUM.length - 1;
+          while (lo < hi) { const m = (lo+hi)>>1; if (CUM[m] < d) lo = m+1; else hi = m; }
+          return lo;
+        }
+        function stopAnim(hideTail){
+          animating = false;
+          if (raf) cancelAnimationFrame(raf); raf = null;
+          tail.setPath([]);
+          document.getElementById('anim').textContent = '动画';
+        }
+        function startAnim(){
+          pause();                                // 停掉时间轴播放
+          idx = 0; resetLine();
+          car.setPosition(path[0]);
+          animating = true; animT0 = 0;
+          document.getElementById('anim').textContent = '停止';
+          raf = requestAnimationFrame(animFrame);
+        }
+        function animFrame(ts){
+          if (!animating) return;
+          if (!animT0) animT0 = ts;
+          const frac = Math.min((ts - animT0)/1000/animDur, 1);
+          const target = frac * TOTAL;
+          const i = idxAtDist(target);
+          let pos;
+          if (i <= 0) pos = path[0];
+          else if (i >= PTS.length - 1) pos = path[PTS.length-1];
+          else {
+            const t = (target - CUM[i-1]) / Math.max(CUM[i] - CUM[i-1], 1e-9);
+            const a = PTS[i-1], b = PTS[i];
+            pos = new AMap.LngLat(a.lng + (b.lng-a.lng)*t, a.lat + (b.lat-a.lat)*t);
+          }
+          growTo(Math.min(i, PTS.length-1));
+          if (i > 0 && i < PTS.length-1) tail.setPath([path[i-1], pos]); else tail.setPath([]);
+          car.setPosition(pos);
+          if (i > 0 && i < PTS.length-1) car.setAngle(bearing(PTS[i-1], PTS[i]));
+          const el = document.getElementById('info');
+          el.textContent = `动画 ${(frac*100).toFixed(0)}% · ${fmt(Math.round(target))} / ${fmt(Math.round(TOTAL))}` +
+            (PTS[Math.min(i, PTS.length-1)].t ? ` · ${new Date(PTS[Math.min(i, PTS.length-1)].t).toLocaleTimeString()}` : '');
+          if (frac >= 1) {                        // 到终点
+            stopAnim(false);
+            done.setPath(path); doneIdx = PTS.length-1;
+            car.setPosition(path[PTS.length-1]);
+            document.getElementById('info').textContent =
+              `动画完成 · 全程 ${fmt(Math.round(TOTAL))}`;
+            return;
+          }
+          raf = requestAnimationFrame(animFrame);
+        }
+        document.getElementById('anim').onclick = () => animating ? stopAnim(false) : startAnim();
+        document.querySelectorAll('.dur').forEach(el => el.onclick = () => {
+          animDur = +el.dataset.d;
+          document.querySelectorAll('.dur').forEach(e => e.classList.remove('on'));
+          el.classList.add('on');
+          if (animating) { stopAnim(false); startAnim(); }   // 换时长重放
         });
         function fmt(m){ return m>=1000 ? (m/1000).toFixed(1)+' km' : m+' m'; }
         function dist(a,b){ let s=0; for(let i=a+1;i<=b;i++){
