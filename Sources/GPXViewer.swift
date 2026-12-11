@@ -364,7 +364,6 @@ enum ReplayStyles {
         let rmin = hex(t.roadMinor), rmaj = hex(t.roadMajor), rglow = hex(t.roadGlow)
         let hw = hex(t.highway), rail = hex(t.rail)
         let b0 = hex(t.building.0), b1 = hex(t.building.1), b2 = hex(t.building.2)
-        let case = t.roadCase ?? ""
         let tcase = t.traceCase ?? hex(t.accent)
         // 道路描边（卡通、地形、纸感：实心描边；霓虹：柔光）
         let roadCaseLayer: String
@@ -793,7 +792,7 @@ final class ReplayEngine: NSObject, ObservableObject, MLNMapViewDelegate {
         guard let first = pts.first, let last = pts.last else { return 0 }
         let cosLat = cos(first.coord.latitude * .pi/180)
         let m = { (a: CLLocationCoordinate2D, b: CLLocationCoordinate2D) in
-            Double.hypot((b.longitude-a.longitude)*111320*cosLat, (b.latitude-a.latitude)*111320)
+            hypot((b.longitude-a.longitude)*111320*cosLat, (b.latitude-a.latitude)*111320)
         }
         var far = 0.0
         for p in pts { far = max(far, m(first.coord, p.coord)) }
@@ -813,7 +812,7 @@ final class ReplayEngine: NSObject, ObservableObject, MLNMapViewDelegate {
     private func travelProgress(_ u0: Double) -> Double {
         let u = min(max(u0, 0), 1)
         let rampIn = 0.18, rampOut = 0.2
-        let area = { (x: Double) in x/2 - sin(.pi*x)/(2*.pi) }
+        let area = { (x: Double) in x/2 - sin(.pi*x)/(2 * .pi) }
         let profile = 1 - rampIn/2 - rampOut/2
         if u < rampIn { return rampIn * area(u/rampIn) / profile }
         if u <= 1-rampOut { return (rampIn/2 + (u-rampIn)) / profile }
@@ -821,8 +820,8 @@ final class ReplayEngine: NSObject, ObservableObject, MLNMapViewDelegate {
         return (rampIn/2 + (1-rampIn-rampOut) + rampOut*(0.5 - area(1-x))) / profile
     }
 
-    private func emptyFeatures() -> MLNFeatureCollection {
-        let e = MLNFeatureCollection(); e.setFeatures([]); return e
+    private func emptyFeatures() -> MLNShape {
+        return MLNShapeCollectionFeature(shapes: [])
     }
 
     /// 生成车头双圈呼吸波纹特征
@@ -833,21 +832,18 @@ final class ReplayEngine: NSObject, ObservableObject, MLNMapViewDelegate {
             f.attributes = ["rr": 16 + 54*p, "ro": 0.75 * pow(1-p, 1.6)]
             return f
         }
-        let arr: [MLNPointFeature] = [
+        let arr: [MLNShape] = [
             ring(phase.truncatingRemainder(dividingBy: 1)),
             ring((phase+0.5).truncatingRemainder(dividingBy: 1))
         ]
-        let fc = MLNFeatureCollection()
-        fc.setFeatures(arr)
-        return fc
+        return MLNShapeCollectionFeature(shapes: arr)
     }
 
     /// 生成轨迹流光（沿已走路线滑动的一段亮线）
     private func flowFeatures(_ t: Double, km: Double) -> MLNShape {
-        let fc = MLNFeatureCollection()
         let flowLen = max(0.25, total*0.05)
-        guard km > flowLen*0.6, total > 0 else { fc.setFeatures([]); return fc }
-        var arr: [MLNPolylineFeature] = []
+        guard km > flowLen*0.6, total > 0 else { return MLNShapeCollectionFeature(shapes: []) }
+        var arr: [MLNShape] = []
         for offset in [0.0, 0.5] {
             let p = ((t/1.6 + offset).truncatingRemainder(dividingBy: 1) + 1).truncatingRemainder(dividingBy: 1)
             let end = p * (km + flowLen*0.5)
@@ -857,8 +853,7 @@ final class ReplayEngine: NSObject, ObservableObject, MLNMapViewDelegate {
                 if cs.count >= 2 { arr.append(MLNPolylineFeature(coordinates: cs, count: UInt(cs.count))) }
             }
         }
-        fc.setFeatures(arr)
-        return fc
+        return MLNShapeCollectionFeature(shapes: arr)
     }
 
 
