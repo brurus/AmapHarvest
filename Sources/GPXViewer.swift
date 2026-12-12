@@ -665,6 +665,9 @@ final class ReplayEngine: NSObject, ObservableObject, MLNMapViewDelegate {
     private var pts: [P] = []
     private var cum: [Double] = []
     private var total: Double = 0
+    /// GPS 跳点：索引 i 表示 pts[i] 与 pts[i-1] 之间是异常瞬移（>500m），此处轨迹断开
+    private var brokenBefore: Set<Int> = []
+    private static let jumpThreshold = 500.0
 
     private weak var map: MLNMapView?
     private var fullSrc: MLNShapeSource?
@@ -705,11 +708,23 @@ final class ReplayEngine: NSObject, ObservableObject, MLNMapViewDelegate {
             return P(coord: CLLocationCoordinate2D(latitude: w.0, longitude: w.1),
                      t: $0.time, spd: $0.speed)
         }
-        // 累计里程
+        // 标记 GPS 跳点（相邻两点相距 >500m 视为瞬移），用于分段绘制与里程归零
+        brokenBefore = []
+        if pts.count > 1 {
+            for i in 1..<pts.count {
+                if hav(pts[i-1].coord, pts[i].coord) > Self.jumpThreshold {
+                    brokenBefore.insert(i)
+                }
+            }
+        }
+        // ★ 高德式轨迹圆滑：拐角切角+贝塞尔弧线（BezierUtil 移植），重建 pts 与断点标记
+        smoothTrajectory()
+        // 累计里程：跳点段不计入（否则动画车会沿斜线飞过去、时长被跳点吃掉）
         cum = [0]
         if pts.count > 1 {
             for i in 1..<pts.count {
-                cum.append(cum[i-1] + hav(pts[i-1].coord, pts[i].coord))
+                let step = brokenBefore.contains(i) ? 0 : hav(pts[i-1].coord, pts[i].coord)
+                cum.append(cum[i-1] + step)
             }
         }
         total = pts.count > 1 ? cum[cum.count-1] : 0
@@ -779,19 +794,38 @@ final class ReplayEngine: NSObject, ObservableObject, MLNMapViewDelegate {
     }
 
     // MARK: 形状构造
+    /// 把 [0...end] 的点按跳点切成若干连续 polyline（跳点处断开，不画穿城斜线）
+    private func segmentShapes(upTo end: Int, appendCar: Bool) -> [MLNShape] {
+        guard pts.count > 1, end >= 1 else { return [] }
+        let limit = min(end, pts.count - 1)
+        var segs: [MLNShape] = []
+        var cur: [CLLocationCoordinate2D] = [pts[0].coord]
+        for i in 1...limit {
+            if brokenBefore.contains(i) {
+                if cur.count >= 2 { segs.append(MLNPolylineFeature(coordinates: cur, count: UInt(cur.count))) }
+                cur = [pts[i].coord]
+            } else {
+                cur.append(pts[i].coord)
+            }
+        }
+        // 车头补点：仅当它偏离当前段末端才补，避免重复接一段
+        if appendCar, let tail = cur.last,
+           tail.latitude != lastCarCoord.latitude || tail.longitude != lastCarCoord.longitude {
+            cur.append(lastCarCoord)
+        }
+        if cur.count >= 2 { segs.append(MLNPolylineFeature(coordinates: cur, count: UInt(cur.count))) }
+        return segs
+    }
     private func fullShape() -> MLNShape? {
-        guard pts.count > 1 else { return nil }
-        let cs = pts.map { $0.coord }
-        return MLNPolylineFeature(coordinates: cs, count: UInt(cs.count))
+        let segs = segmentShapes(upTo: pts.count - 1, appendCar: false)
+        guard !segs.isEmpty else { return nil }
+        return MLNShapeCollectionFeature(shapes: segs)
     }
     private func doneShape() -> MLNShape? {
         guard doneIdx >= 1, pts.count > 1 else { return nil }
-        var cs = Array(pts[0...min(doneIdx, pts.count-1)].map { $0.coord })
-        // 仅当车头偏离已画末端时才补一段，避免静态全程时把车头(终点)再接一次
-        if let tail = cs.last, tail.latitude != lastCarCoord.latitude || tail.longitude != lastCarCoord.longitude {
-            cs.append(lastCarCoord)
-        }
-        return MLNPolylineFeature(coordinates: cs, count: UInt(cs.count))
+        let segs = segmentShapes(upTo: doneIdx, appendCar: true)
+        guard !segs.isEmpty else { return nil }
+        return MLNShapeCollectionFeature(shapes: segs)
     }
     private func carFeature() -> MLNShape {
         let f = MLNPointFeature()
@@ -831,6 +865,8 @@ final class ReplayEngine: NSObject, ObservableObject, MLNMapViewDelegate {
         let i = idxAtDist(dd)
         if i <= 0 { return pts[0].coord }
         if i >= pts.count-1 { return pts[pts.count-1].coord }
+        // 跳点段里程未增长，跨段时不插值，直接落到段新起点
+        if brokenBefore.contains(i) { return pts[i].coord }
         let t = (dd - cum[i-1]) / max(cum[i] - cum[i-1], 1e-9)
         let a = pts[i-1].coord, b = pts[i].coord
         return CLLocationCoordinate2D(latitude: a.latitude + (b.latitude-a.latitude)*t,
@@ -842,6 +878,14 @@ final class ReplayEngine: NSObject, ObservableObject, MLNMapViewDelegate {
         guard pts.count > 1 else { smoothHeadings = []; return }
         var raw: [Double] = []
         for i in pts.indices {
+            // 跳点两侧取航向会跨越瞬移，改用本段相邻点
+            if brokenBefore.contains(i) {
+                let nb = min(i + 1, pts.count - 1)
+                let y0 = (pts[nb].coord.longitude - pts[i].coord.longitude) * cos(pts[i].coord.latitude * .pi/180)
+                let x0 = (pts[nb].coord.latitude - pts[i].coord.latitude)
+                raw.append(atan2(y0, x0) * 180 / .pi)
+                continue
+            }
             let d = cum[i]
             let a = coordAt(d - 60), b = coordAt(d + 60)
             let y = (b.longitude - a.longitude) * cos(pts[i].coord.latitude * .pi/180)
@@ -879,16 +923,86 @@ final class ReplayEngine: NSObject, ObservableObject, MLNMapViewDelegate {
         return smoothHeadings[min(max(i, 0), smoothHeadings.count-1)]
     }
 
-    /// 梯形速度曲线的位移积分：sin² 匀加速 → 匀速 → sin² 匀减速
-    private func travelProgress(_ u0: Double) -> Double {
-        let u = min(max(u0, 0), 1)
-        let rampIn = 0.18, rampOut = 0.2
-        let area = { (x: Double) in x/2 - sin(.pi*x)/(2 * .pi) }
-        let profile = 1 - rampIn/2 - rampOut/2
-        if u < rampIn { return rampIn * area(u/rampIn) / profile }
-        if u <= 1-rampOut { return (rampIn/2 + (u-rampIn)) / profile }
-        let x = (u-(1-rampOut))/rampOut
-        return (rampIn/2 + (1-rampIn-rampOut) + rampOut*(0.5 - area(1-x))) / profile
+    /// 高德 cubic-bezier 缓动求解器（JS SDK 2.0 easing 明文移植，ease-in-out: 0.42,0,0.58,1）
+    /// 给定进度 x∈[0,1]，反解贝塞尔参数 t（二分），返回缓动后进度
+    private func gaEase(_ x: Double) -> Double {
+        let x1 = 0.42, y1 = 0.0, x2 = 0.58, y2 = 1.0
+        func bez(_ t: Double, _ a: Double, _ b: Double) -> Double {
+            let ca = 1.0 + 3*a - 3*b, cb = 3*b - 6*a, cc = 3*a
+            return ((ca*t + cb)*t + cc)*t
+        }
+        var lo = 0.0, hi = 1.0, t = min(max(x, 0), 1)
+        for _ in 0..<14 {
+            let v = bez(t, x1, x2)
+            if abs(v - x) < 1e-7 { break }
+            if v < x { lo = t } else { hi = t }
+            t = (lo + hi) / 2
+        }
+        return bez(t, y1, y2)
+    }
+
+    /// 高德式轨迹圆滑（BezierUtil.getCoordsWithControlPoints 同源算法）：
+    /// 拐角 >12° 时切角生成二次贝塞尔弧线，替代折线硬转；采样点数随切角长度自适应。
+    /// 跳点断口两侧不跨段平滑；插入点时间按相邻原点线性插值，真实时间轴播放不受影响。
+    private func smoothTrajectory() {
+        guard pts.count > 3 else { return }
+        let radius = 25.0          // 切角半径上限（米）
+        let minTurn = 12.0         // 拐角小于 12° 视为直线不处理
+        var starts = Array(brokenBefore).sorted() + [pts.count]
+        var out: [P] = []
+        var outBroken: Set<Int> = []
+        var segA = 0
+        for b in starts {
+            let segEnd = min(b, pts.count - 1)
+            if segA > segEnd { break }
+            let firstIdx = out.count
+            if segEnd - segA + 1 < 3 {
+                for j in segA...segEnd { out.append(pts[j]) }
+            } else {
+                out.append(pts[segA])
+                for i in (segA+1)..<segEnd {
+                    let A = pts[i-1].coord, Pp = pts[i].coord, B = pts[i+1].coord
+                    let d1 = hav(A, Pp), d2 = hav(Pp, B)
+                    guard d1 > 1, d2 > 1 else { out.append(pts[i]); continue }
+                    if abs(wrap180(headingDeg(A, Pp) - headingDeg(Pp, B))) < minTurn {
+                        out.append(pts[i]); continue
+                    }
+                    // 切角长度：随段长收缩，封顶 radius（getSplitNum 思想的反向应用）
+                    var k = min(d1, d2) * 0.35
+                    if k > radius { k = radius }
+                    if k > d1*0.4 { k = d1*0.4 }
+                    if k > d2*0.4 { k = d2*0.4 }
+                    // 切角端点（度坐标局部线性化：每米度差 × 米数）
+                    let p1 = CLLocationCoordinate2D(latitude: Pp.latitude + (A.latitude-Pp.latitude)/d1*k,
+                                                    longitude: Pp.longitude + (A.longitude-Pp.longitude)/d1*k)
+                    let p2 = CLLocationCoordinate2D(latitude: Pp.latitude + (B.latitude-Pp.latitude)/d2*k,
+                                                    longitude: Pp.longitude + (B.longitude-Pp.longitude)/d2*k)
+                    func lerpT(_ a: Date?, _ b2: Date?, _ f: Double) -> Date? {
+                        guard let x = a, let y = b2 else { return nil }
+                        return x.addingTimeInterval(y.timeIntervalSince(x) * f)
+                    }
+                    let t1 = lerpT(pts[i-1].t, pts[i].t, k/d1)
+                    let t2 = lerpT(pts[i].t, pts[i+1].t, k/d2)
+                    out.append(P(coord: p1, t: t1, spd: pts[i].spd))
+                    // 弧线采样：每 5m 一个点，2~6 点自适应
+                    let nS = max(2, min(6, Int(k/5)))
+                    for j in 1..<nS {
+                        let u = Double(j)/Double(nS)
+                        let c = CLLocationCoordinate2D(
+                            latitude: (1-u)*(1-u)*p1.latitude + 2*(1-u)*u*Pp.latitude + u*u*p2.latitude,
+                            longitude: (1-u)*(1-u)*p1.longitude + 2*(1-u)*u*Pp.longitude + u*u*p2.longitude)
+                        out.append(P(coord: c, t: lerpT(t1, t2, u), spd: pts[i].spd))
+                    }
+                    out.append(P(coord: p2, t: t2, spd: pts[i].spd))
+                }
+                out.append(pts[segEnd])
+            }
+            if firstIdx > 0 { outBroken.insert(firstIdx) }
+            segA = segEnd + 1
+            if segEnd >= pts.count - 1 { break }
+        }
+        pts = out
+        brokenBefore = outBroken
     }
 
     private func emptyFeatures() -> MLNShape {
@@ -920,7 +1034,17 @@ final class ReplayEngine: NSObject, ObservableObject, MLNMapViewDelegate {
             let end = p * (km + flowLen*0.5)
             let a = max(0, end - flowLen), b = min(km, end)
             if b - a > 5 {
-                let cs = stride(from: a, through: b, by: max((b-a)/12, 1)).map { coordAt($0) }
+                let dists = stride(from: a, through: b, by: max((b-a)/12, 1))
+                var cs: [CLLocationCoordinate2D] = []
+                var lastI = -1
+                for dd in dists {
+                    let ii = idxAtDist(dd)
+                    if lastI >= 0 && brokenBefore.contains(ii) {
+                        if cs.count >= 2 { arr.append(MLNPolylineFeature(coordinates: cs, count: UInt(cs.count))) }
+                        cs = []
+                    }
+                    cs.append(coordAt(dd)); lastI = ii
+                }
                 if cs.count >= 2 { arr.append(MLNPolylineFeature(coordinates: cs, count: UInt(cs.count))) }
             }
         }
@@ -1012,7 +1136,9 @@ final class ReplayEngine: NSObject, ObservableObject, MLNMapViewDelegate {
         idx += 1
         doneIdx = idx
         lastCarCoord = pts[idx].coord
-        if idx > 0 { lastHeading = headingDeg(pts[idx-1].coord, pts[idx].coord) }
+        if idx > 0 && !brokenBefore.contains(idx) {
+            lastHeading = headingDeg(pts[idx-1].coord, pts[idx].coord)
+        }
         pushSources()
         playInfo()
         schedule()
@@ -1074,7 +1200,7 @@ final class ReplayEngine: NSObject, ObservableObject, MLNMapViewDelegate {
 
         // 梯形速度曲线：匀加速 → 匀速 → 匀减速，位移解析积分无跳变
         let u = min(max((t-travelStart)/(pullStart-travelStart), 0), 1)
-        let progress = travelProgress(u)
+        let progress = gaEase(u)
         let km = progress * total
 
         let i = idxAtDist(km)
