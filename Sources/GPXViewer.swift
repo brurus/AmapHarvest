@@ -1,5 +1,5 @@
 import SwiftUI
-import MapLibre
+import MapKit
 import QuartzCore
 import Combine
 import UniformTypeIdentifiers
@@ -205,7 +205,7 @@ struct DocumentPicker: UIViewControllerRepresentable {
     }
 }
 
-// MARK: - 回放播放器（MapLibre GL：零 Key、12 套主题、3D 楼块、发光轨迹）
+// MARK: - 回放播放器（MapKit 系统底图 + 自绘轨迹层：矢量不糊、3D 楼块、发光轨迹）
 
 struct GPXPlayerView: View {
     let url: URL
@@ -307,48 +307,32 @@ struct GPXPlayerView: View {
     }
 }
 
-// MARK: - 地图风格系统（12 套主题，深浅两组；参照 route-map-studio 配色）
+// MARK: - 地图风格系统（MapKit 系统底图：标准 / 卫星混合）
 
-/// 单套主题的全部配色与画法参数
-/// 高德栅格底图风格（appmaptile 公开瓦片服务）：
-/// - "amap"     标准路网图（含地名注记），浅底
-/// - "amap-sat" 卫星影像 + 路网注记叠加，深底
-/// 高德瓦片按 GCJ02 切片，轨迹坐标直画 → 底图与轨迹零偏移完美贴合
+/// 单套风格：系统底图类型 + 轨迹配色画法参数
+/// MapKit 国内底图为 GCJ02 对齐显示，轨迹坐标直画 → 与底图贴合（同高德栅格方案）
+/// - "standard" 系统标准图（矢量渲染，放大不糊，含 3D 建筑），浅底
+/// - "hybrid"   卫星影像 + 地名路网注记，深底
 struct ReplayStyle {
     let id: String
     let label: String
     let dark: Bool
+    let mapType: MKMapType
     let accent: UIColor          // 轨迹主色 / HUD 强调色
     let halo: UIColor            // 轨迹光晕色
     let ghostColor: String       // 未走底线色
     let glow: Bool               // 卫星深底用发光画法，标准浅底用描边画法
+
+    var ghost: UIColor { UIColor(hex: ghostColor) }
 }
 
 enum ReplayStyles {
-    // wprd 通道 scl=2 → 512×512 高清瓦片（webrd 只有 256，3x 屏上发糊）
-    // 512px 纹理覆盖与 256 相同地理范围，tileSize 仍写 256，渲染器按原生分辨率采样
-    static let roadTiles = [
-        "https://wprd01.is.autonavi.com/appmaptile?lang=zh_cn&size=1&scl=2&style=7&x={x}&y={y}&z={z}",
-        "https://wprd02.is.autonavi.com/appmaptile?lang=zh_cn&size=1&scl=2&style=7&x={x}&y={y}&z={z}",
-        "https://wprd03.is.autonavi.com/appmaptile?lang=zh_cn&size=1&scl=2&style=7&x={x}&y={y}&z={z}",
-        "https://wprd04.is.autonavi.com/appmaptile?lang=zh_cn&size=1&scl=2&style=7&x={x}&y={y}&z={z}"]
-    static let satTiles = [
-        "https://webst01.is.autonavi.com/appmaptile?style=6&x={x}&y={y}&z={z}",
-        "https://webst02.is.autonavi.com/appmaptile?style=6&x={x}&y={y}&z={z}",
-        "https://webst03.is.autonavi.com/appmaptile?style=6&x={x}&y={y}&z={z}",
-        "https://webst04.is.autonavi.com/appmaptile?style=6&x={x}&y={y}&z={z}"]
-    static let roadOverlayTiles = [
-        "https://wprd01.is.autonavi.com/appmaptile?lang=zh_cn&size=1&scl=2&style=8&x={x}&y={y}&z={z}",
-        "https://wprd02.is.autonavi.com/appmaptile?lang=zh_cn&size=1&scl=2&style=8&x={x}&y={y}&z={z}",
-        "https://wprd03.is.autonavi.com/appmaptile?lang=zh_cn&size=1&scl=2&style=8&x={x}&y={y}&z={z}",
-        "https://wprd04.is.autonavi.com/appmaptile?lang=zh_cn&size=1&scl=2&style=8&x={x}&y={y}&z={z}"]
-
     static let all: [ReplayStyle] = [
-        ReplayStyle(id: "amap", label: "高德地图", dark: false,
+        ReplayStyle(id: "standard", label: "标准地图", dark: false, mapType: .standard,
             accent: UIColor(red: 22/255, green: 119/255, blue: 255/255, alpha: 1),
             halo: UIColor(red: 79/255, green: 168/255, blue: 255/255, alpha: 1),
             ghostColor: "#1a5fb8", glow: false),
-        ReplayStyle(id: "amap-sat", label: "卫星影像", dark: true,
+        ReplayStyle(id: "hybrid", label: "卫星影像", dark: true, mapType: .hybrid,
             accent: UIColor(red: 0, green: 229/255, blue: 255/255, alpha: 1),
             halo: UIColor(red: 0, green: 144/255, blue: 255/255, alpha: 1),
             ghostColor: "#00c8e0", glow: true),
@@ -357,141 +341,179 @@ enum ReplayStyles {
     static func theme(_ id: String) -> ReplayStyle {
         all.first { $0.id == id } ?? all[0]
     }
+}
 
-    static func hex(_ c: UIColor) -> String {
-        var r: CGFloat = 0, g: CGFloat = 0, b: CGFloat = 0
-        c.getRed(&r, green: &g, blue: &b, alpha: nil)
-        return String(format: "#%02X%02X%02X", Int(r*255), Int(g*255), Int(b*255))
-    }
-
-    static func styleJSON(_ t: ReplayStyle) -> String {
-        let accent = hex(t.accent), halo = hex(t.halo)
-        let roadJSON = roadTiles.map { "\"\($0)\"" }.joined(separator: ",")
-        let satJSON = satTiles.map { "\"\($0)\"" }.joined(separator: ",")
-        let overlayJSON = roadOverlayTiles.map { "\"\($0)\"" }.joined(separator: ",")
-        // 轨迹三层：卫星深底 = 宽发光模糊层 + 亮芯线；标准浅底 = 半透明光晕 + 实芯线
-        let traceLayers: String
-        if t.glow {
-            traceLayers = """
-            {"id":"done-glow","type":"line","source":"route-done",
-             "layout":{"line-cap":"round","line-join":"round"},
-             "paint":{"line-color":"\(halo)","line-width":14,"line-blur":8,"line-opacity":0.9}},
-            {"id":"done-core","type":"line","source":"route-done",
-             "layout":{"line-cap":"round","line-join":"round"},
-             "paint":{"line-color":"\(accent)","line-width":6}},
-            """
-        } else {
-            traceLayers = """
-            {"id":"done-glow","type":"line","source":"route-done",
-             "layout":{"line-cap":"round","line-join":"round"},
-             "paint":{"line-color":"\(halo)","line-width":9,"line-opacity":0.45}},
-            {"id":"done-core","type":"line","source":"route-done",
-             "layout":{"line-cap":"round","line-join":"round"},
-             "paint":{"line-color":"\(accent)","line-width":5.5}},
-            """
-        }
-        // 卫星模式：影像底图上叠路网注记透明瓦片；标准模式：单层完整路网图
-        let baseSource: String
-        let baseLayers: String
-        if t.dark {
-            baseSource = """
-            "amap-base": {"type":"raster","tiles":[\(satJSON)],"tileSize":256,"maxzoom":18},
-            "amap-road": {"type":"raster","tiles":[\(overlayJSON)],"tileSize":256,"maxzoom":18},
-            """
-            baseLayers = """
-            {"id":"amap-img","type":"raster","source":"amap-base"},
-            {"id":"amap-road","type":"raster","source":"amap-road"},
-            """
-        } else {
-            baseSource = """
-            "amap-base": {"type":"raster","tiles":[\(roadJSON)],"tileSize":256,"maxzoom":18},
-            """
-            baseLayers = """
-            {"id":"amap-img","type":"raster","source":"amap-base"},
-            """
-        }
-        return """
-        {
-          "version": 8,
-          "name": "\(t.id)",
-          "sources": {
-            \(baseSource)
-            "route-full": {"type":"geojson","data":{"type":"FeatureCollection","features":[]}},
-            "route-done": {"type":"geojson","data":{"type":"FeatureCollection","features":[]}},
-            "car-pos": {"type":"geojson","data":{"type":"FeatureCollection","features":[]}},
-            "pulse-pos": {"type":"geojson","data":{"type":"FeatureCollection","features":[]}},
-            "flow": {"type":"geojson","data":{"type":"FeatureCollection","features":[]}}
-          },
-          "layers": [
-            \(baseLayers)
-            {"id":"route-ghost","type":"line","source":"route-full",
-             "layout":{"line-cap":"round","line-join":"round"},
-             "paint":{"line-color":"\(t.ghostColor)","line-opacity":\(t.glow ? 0.32 : 0.5),"line-width":\(t.glow ? 3.5 : 3)}},
-            \(traceLayers)
-            {"id":"flow-line","type":"line","source":"flow",
-             "layout":{"line-cap":"round","line-join":"round"},
-             "paint":{"line-color":"\(accent)","line-width":5,"line-blur":2,"line-opacity":0.85}},
-            {"id":"pulse-ring","type":"circle","source":"pulse-pos",
-             "paint":{
-               "circle-radius":["get","rr"],
-               "circle-color":"\(halo)",
-               "circle-opacity":["get","ro"],
-               "circle-stroke-width":2,
-               "circle-stroke-color":"\(accent)",
-               "circle-stroke-opacity":["get","ro"]
-             }},
-            {"id":"car-halo","type":"circle","source":"car-pos",
-             "paint":{"circle-color":"\(accent)","circle-radius":13,"circle-opacity":0.4,"circle-blur":0.6}},
-            {"id":"car-sym","type":"symbol","source":"car-pos",
-             "layout":{"icon-image":"car-icon","icon-size":0.95,"icon-rotation-alignment":"map","icon-rotate":["get","heading"],"icon-allow-overlap":true}}
-          ]
-        }
-        """
-    }
-
-    /// 写到 tmp 供 MLNMapView.styleURL 加载
-    static func url(_ theme: ReplayStyle) -> URL {
-        let f = FileManager.default.temporaryDirectory
-            .appendingPathComponent("replay-\(theme.id).json")
-        try? styleJSON(theme).data(using: .utf8)!.write(to: f)
-        return f
-    }
-    static func url(_ id: String) -> URL { url(theme(id)) }
-
-    /// 车头三角图标（朝上，随 heading 旋转）
-    static func carIcon() -> UIImage {
-        let size = CGSize(width: 28, height: 28)
-        return UIGraphicsImageRenderer(size: size).image { ctx in
-            let p = UIBezierPath()
-            p.move(to: CGPoint(x: 14, y: 3))
-            p.addLine(to: CGPoint(x: 24, y: 24))
-            p.addLine(to: CGPoint(x: 14, y: 18))
-            p.addLine(to: CGPoint(x: 4, y: 24))
-            p.close()
-            UIColor(white: 1, alpha: 1).setFill()
-            p.fill()
-            UIColor(red: 0, green: 0.9, blue: 1, alpha: 1).setStroke()
-            p.lineWidth = 2
-            p.stroke()
-        }
+extension UIColor {
+    convenience init(hex: String) {
+        var v: UInt64 = 0
+        let str = hex.trimmingCharacters(in: .whitespacesAndNewlines)
+            .replacingOccurrences(of: "#", with: "")
+        Scanner(string: str).scanHexInt64(&v)
+        self.init(red: CGFloat((v >> 16) & 0xFF)/255,
+                  green: CGFloat((v >> 8) & 0xFF)/255,
+                  blue: CGFloat(v & 0xFF)/255, alpha: 1)
     }
 }
 
 private let kBlue = UIColor(red: 22/255, green: 119/255, blue: 255/255, alpha: 1)
 private let kOrange = UIColor(red: 1, green: 125/255, blue: 26/255, alpha: 1)
 
-/// 双模式回放引擎（MapLibre GL）：
+// MARK: - 轨迹覆盖层（MapKit 自绘：一层画完全部元素）
+
+/// 携带全部绘制状态；引擎每帧更新字段后触发 renderer 重绘
+final class TraceOverlay: NSObject, MKOverlay {
+    var segmentsFull: [[CLLocationCoordinate2D]] = []   // 未走幽灵线（按跳点分段）
+    var segmentsDone: [[CLLocationCoordinate2D]] = []   // 已走线（含车头补点）
+    var flowSegs: [[CLLocationCoordinate2D]] = []       // 流光段（空 = 隐藏）
+    var pulsePhase: Double = -1                         // <0 隐藏，否则双圈呼吸相位
+    var carCoord = CLLocationCoordinate2D()
+    var carHeading: Double = 0                          // 地面航向（正北起顺时针）
+    var mapHeading: Double = 0                          // 相机朝向，屏幕角 = carHeading - mapHeading
+    var style: ReplayStyle
+    let boundingMapRect: MKMapRect
+    let coordinate: CLLocationCoordinate2D
+
+    init(style: ReplayStyle, coords: [CLLocationCoordinate2D]) {
+        self.style = style
+        var minLat = 0.0, maxLat = 0.0, minLon = 0.0, maxLon = 0.0
+        if let f = coords.first {
+            minLat = f.latitude; maxLat = f.latitude
+            minLon = f.longitude; maxLon = f.longitude
+            for c in coords {
+                minLat = min(minLat, c.latitude); maxLat = max(maxLat, c.latitude)
+                minLon = min(minLon, c.longitude); maxLon = max(maxLon, c.longitude)
+            }
+        }
+        let pSW = MKMapPoint(CLLocationCoordinate2D(latitude: minLat, longitude: minLon))
+        let pNE = MKMapPoint(CLLocationCoordinate2D(latitude: maxLat, longitude: maxLon))
+        boundingMapRect = MKMapRect(x: min(pSW.x, pNE.x), y: min(pSW.y, pNE.y),
+                                    width: abs(pNE.x - pSW.x), height: abs(pNE.y - pSW.y))
+        coordinate = CLLocationCoordinate2D(latitude: (minLat+maxLat)/2, longitude: (minLon+maxLon)/2)
+    }
+}
+
+/// 统一绘制：幽灵全程线 → 已走光晕/芯线 → 流光 → 双圈波纹 → 车头光斑/三角
+/// 坐标系：context 单位 = map point，屏幕像素宽度 = 期望pt / zoomScale
+final class TraceRenderer: MKOverlayPathRenderer {
+    private let ov: TraceOverlay
+
+    init(overlay: TraceOverlay) {
+        self.ov = overlay
+        super.init(overlay: overlay)
+    }
+
+    private func pt(_ c: CLLocationCoordinate2D) -> CGPoint {
+        point(for: MKMapPoint(c))
+    }
+
+    private func path(of segs: [[CLLocationCoordinate2D]]) -> CGMutablePath {
+        let p = CGMutablePath()
+        for seg in segs {
+            guard seg.count >= 2 else { continue }
+            p.move(to: pt(seg[0]))
+            p.addLines(to: seg.dropFirst().map { pt($0) })
+        }
+        return p
+    }
+
+    override func draw(_ mapRect: MKMapRect, zoomScale: MKZoomScale, in context: CGContext) {
+        let st = ov.style
+        let zs = CGFloat(zoomScale)
+        context.setLineCap(.round)
+        context.setLineJoin(.round)
+
+        // ── 幽灵全程线 ──
+        if !ov.segmentsFull.isEmpty {
+            context.addPath(path(of: ov.segmentsFull))
+            context.setStrokeColor(st.ghost.withAlphaComponent(st.glow ? 0.32 : 0.5).cgColor)
+            context.setLineWidth(3 / zs)
+            context.strokePath()
+        }
+        // ── 已走线：光晕（多层描边伪发光）+ 芯线 ──
+        if !ov.segmentsDone.isEmpty {
+            let p = path(of: ov.segmentsDone)
+            if st.glow {
+                // 卫星深底：宽光晕三层渐隐 + 亮芯
+                for (w, a) in [(14.0, 0.18), (10.0, 0.35), (7.5, 0.7)] {
+                    context.addPath(p)
+                    context.setStrokeColor(st.halo.withAlphaComponent(a).cgColor)
+                    context.setLineWidth(w / zs)
+                    context.strokePath()
+                }
+            } else {
+                // 标准浅底：半透明光晕描边
+                context.addPath(p)
+                context.setStrokeColor(st.halo.withAlphaComponent(0.45).cgColor)
+                context.setLineWidth(9 / zs)
+                context.strokePath()
+            }
+            context.addPath(p)
+            context.setStrokeColor(st.accent.cgColor)
+            context.setLineWidth((st.glow ? 6 : 5.5) / zs)
+            context.strokePath()
+        }
+        // ── 流光（沿已走路线滑动的一段亮线，带光晕）──
+        if !ov.flowSegs.isEmpty {
+            let fp = path(of: ov.flowSegs)
+            context.addPath(fp)
+            context.setStrokeColor(st.accent.withAlphaComponent(0.35).cgColor)
+            context.setLineWidth(7 / zs)
+            context.strokePath()
+            context.addPath(fp)
+            context.setStrokeColor(st.accent.withAlphaComponent(0.9).cgColor)
+            context.setLineWidth(4.5 / zs)
+            context.strokePath()
+        }
+        // ── 车头光斑 + 双圈呼吸波纹 ──
+        let carPt = pt(ov.carCoord)
+        context.setFillColor(st.accent.withAlphaComponent(0.4).cgColor)
+        let halo = 13 / zs
+        context.fillEllipse(in: CGRect(x: carPt.x-halo, y: carPt.y-halo, width: 2*halo, height: 2*halo))
+        if ov.pulsePhase >= 0 {
+            for off in [0.0, 0.5] {
+                let ph = (ov.pulsePhase + off).truncatingRemainder(dividingBy: 1)
+                let rr = (16 + 54*ph) / zs
+                let ro = 0.75 * pow(1 - ph, 1.6)
+                let r = CGRect(x: carPt.x-rr, y: carPt.y-rr, width: 2*rr, height: 2*rr)
+                context.setFillColor(st.halo.withAlphaComponent(ro).cgColor)
+                context.fillEllipse(in: r)
+                context.setStrokeColor(st.accent.withAlphaComponent(ro).cgColor)
+                context.setLineWidth(2 / zs)
+                context.strokeEllipse(in: r)
+            }
+        }
+        // ── 车头三角（朝上，随航向-相机朝向旋转；map point 空间 y 向南，与屏幕同向）──
+        context.saveGState()
+        context.translateBy(x: carPt.x, y: carPt.y)
+        context.rotate(by: CGFloat((ov.carHeading - ov.mapHeading) * .pi / 180))
+        let tri = CGMutablePath()
+        tri.move(to: CGPoint(x: 0, y: -11/zs))
+        tri.addLine(to: CGPoint(x: 10/zs, y: 10/zs))
+        tri.addLine(to: CGPoint(x: 0, y: 4/zs))
+        tri.addLine(to: CGPoint(x: -10/zs, y: 10/zs))
+        tri.closeSubpath()
+        context.addPath(tri)
+        context.setFillColor(UIColor.white.cgColor)
+        context.fillPath()
+        context.addPath(tri)
+        context.setStrokeColor(st.accent.cgColor)
+        context.setLineWidth(2 / zs)
+        context.strokePath()
+        context.restoreGState()
+    }
+}
+
+/// 双模式回放引擎（MapKit 系统底图 + 自绘轨迹层）：
 /// - 动画：CADisplayLink 逐帧，发光轨迹按里程平滑生长 + 车头插值滑行
 /// - 播放：Timer 按真实时间轴逐点步进（x1/x2/x4/x8）
-/// 图层结构（每次 style 加载后重建）：
-///   route-full（灰底全程线）→ done-glow（宽模糊发光）→ done-core（亮芯线）→ car-halo → car-sym（车头三角）
-final class ReplayEngine: NSObject, ObservableObject, MLNMapViewDelegate {
+/// - 轨迹层：TraceOverlay + TraceRenderer（幽灵线 → 光晕/芯线 → 流光 → 波纹 → 车头三角）
+final class ReplayEngine: NSObject, ObservableObject, MKMapViewDelegate {
     @Published var info = ""
     @Published var playing = false
     @Published var animating = false
     @Published var mult = 1
     @Published var animDur = 20
-    @Published var styleName = "amap"
+    @Published var styleName = "standard"
     @Published var followSystem = true
     private var systemIsDark = false
 
@@ -512,12 +534,9 @@ final class ReplayEngine: NSObject, ObservableObject, MLNMapViewDelegate {
     private static let jumpSpeed = 60.0             // 速度上限：60m/s = 216km/h，超过视为瞬移
     private static let jumpFallback = 5000.0        // 无时间戳兜底：5km 以上视为瞬移
 
-    private weak var map: MLNMapView?
-    private var fullSrc: MLNShapeSource?
-    private var doneSrc: MLNShapeSource?
-    private var carSrc: MLNShapeSource?
-    private var pulseSrc: MLNShapeSource?
-    private var flowSrc: MLNShapeSource?
+    private weak var map: MKMapView?
+    private var overlay: TraceOverlay?
+    private var renderer: TraceRenderer?
     private var lastCarCoord = CLLocationCoordinate2D(latitude: 0, longitude: 0)
     private var lastHeading: Double = 0
     private var didInitialFit = false
@@ -527,7 +546,8 @@ final class ReplayEngine: NSObject, ObservableObject, MLNMapViewDelegate {
     // 巡航镜头基准朝向（起点→终点，环线回退正北）
     private var baseBearing: Double = 0
     private var fitCameraCenter = CLLocationCoordinate2D()
-    private var fitCameraZoom: Double = 14
+    private var fitSpanW: Double = 0      // fit 后可视宽度（map point）
+    private var fitAlt: Double = 0        // fit 后相机高度（米）
 
     private var idx = 0
     private var doneIdx = 0
@@ -538,14 +558,15 @@ final class ReplayEngine: NSObject, ObservableObject, MLNMapViewDelegate {
         let f = DateFormatter(); f.dateFormat = "HH:mm:ss"; return f
     }()
 
-    func attach(_ map: MLNMapView, track: GPXTrack) {
+    func attach(_ map: MKMapView, track: GPXTrack) {
         self.map = map
         map.delegate = self
-        map.logoView.isHidden = true
         map.isPitchEnabled = true
         map.isRotateEnabled = true
+        map.showsBuildings = true
+        map.mapType = ReplayStyles.theme(styleName).mapType
 
-        // 高德栅格底图按 GCJ02 切片，轨迹原始坐标直画 → 底图与轨迹零偏移完美贴合
+        // MapKit 国内底图 GCJ02 对齐显示，轨迹坐标直画 → 与底图贴合
         pts = track.points.map {
             P(coord: CLLocationCoordinate2D(latitude: $0.lat, longitude: $0.lon),
               t: $0.time, spd: $0.speed)
@@ -591,9 +612,20 @@ final class ReplayEngine: NSObject, ObservableObject, MLNMapViewDelegate {
         lastCarCoord = pts.last?.coord ?? CLLocationCoordinate2D()
         info = "\(pts.count) 点 · 全程 \(fmt(total))"
         didInitialFit = false
-        map.styleURL = ReplayStyles.url(styleName)   // 加载完成后 didFinishLoading 里绑定数据 + 首次 fit
-        // 注意：此处不能 fitAll —— view 尚未布局、style 未加载，算出的 bounds 会失真
-        // 把轨迹缩成一个点（只剩车头标记）。改到 didFinishLoading 后异步执行。
+        rebuildOverlay()   // 建覆盖层挂到地图，完成后异步 fit
+        // 注意：此处不能 fitAll —— view 尚未布局，算出的 bounds 会失真
+    }
+
+    /// 重建轨迹覆盖层（attach / 复位后调用）
+    private func rebuildOverlay() {
+        guard let map = map else { return }
+        if let old = overlay { map.removeOverlay(old) }
+        let ov = TraceOverlay(style: ReplayStyles.theme(styleName), coords: pts.map { $0.coord })
+        ov.carCoord = lastCarCoord
+        overlay = ov
+        map.addOverlay(ov, level: .aboveLabels)
+        pushOverlay()
+        scheduleInitialFit()
     }
 
     private func fitAll() {
@@ -606,15 +638,18 @@ final class ReplayEngine: NSObject, ObservableObject, MLNMapViewDelegate {
         if abs(maxLat - minLat) < 1e-4 && abs(maxLon - minLon) < 1e-4 {
             minLat -= 5e-4; maxLat += 5e-4; minLon -= 5e-4; maxLon += 5e-4
         }
-        let b = MLNCoordinateBounds(sw: CLLocationCoordinate2D(latitude: minLat, longitude: minLon),
-                                    ne: CLLocationCoordinate2D(latitude: maxLat, longitude: maxLon))
+        let pSW = MKMapPoint(CLLocationCoordinate2D(latitude: minLat, longitude: minLon))
+        let pNE = MKMapPoint(CLLocationCoordinate2D(latitude: maxLat, longitude: maxLon))
+        let rect = MKMapRect(x: min(pSW.x, pNE.x), y: min(pSW.y, pNE.y),
+                             width: abs(pNE.x - pSW.x), height: abs(pNE.y - pSW.y))
         // HUD 现在三行（播放/倍速 + 时长 + 风格 + 状态），底部留出约 140pt 即可；
         // 之前 230pt 在竖向小屏上会把可视区挤没，导致轨迹被缩成一个点。
         let pad = UIEdgeInsets(top: 40, left: 28, bottom: 140, right: 28)
-        map.setVisibleCoordinateBounds(b, edgePadding: pad, animated: false)
-        // 记录全景镜头参数，供动画收尾拉高复位
+        map.setVisibleMapRect(rect, edgePadding: pad, animated: false)
+        // 记录全景镜头参数（可视宽度 + 相机高度），巡航/收尾按比例推拉，收尾与拉高末态一致不跳变
         fitCameraCenter = CLLocationCoordinate2D(latitude: (minLat+maxLat)/2, longitude: (minLon+maxLon)/2)
-        fitCameraZoom = map.zoomLevel
+        fitSpanW = map.visibleMapRect.size.width
+        fitAlt = map.camera.altitude
     }
 
     /// 首次 fit 延后到 style 加载 + view 布局完成后，避免零尺寸下算出错误缩放
@@ -631,30 +666,26 @@ final class ReplayEngine: NSObject, ObservableObject, MLNMapViewDelegate {
         }
     }
 
-    // MARK: 图层装配（style 加载完成 / 切风格后重建）
-    func mapView(_ mapView: MLNMapView, didFinishLoading style: MLNStyle) {
-        // 所有图层已在 style JSON 中定义（按当前主题配色生成），这里只把轨迹数据绑到对应 source
-        style.setImage(ReplayStyles.carIcon(), forName: "car-icon")
-        fullSrc = style.source(withIdentifier: "route-full") as? MLNShapeSource
-        doneSrc = style.source(withIdentifier: "route-done") as? MLNShapeSource
-        carSrc  = style.source(withIdentifier: "car-pos") as? MLNShapeSource
-        pulseSrc = style.source(withIdentifier: "pulse-pos") as? MLNShapeSource
-        flowSrc = style.source(withIdentifier: "flow") as? MLNShapeSource
-        pushSources()
-        // 首次布局定帧：等 runloop 走完（view 拿到真实 frame）再把整条轨迹框进视野
-        scheduleInitialFit()
+    // MARK: 图层装配
+    func mapView(_ mapView: MKMapView, rendererFor overlay: MKOverlay) -> MKOverlayRenderer {
+        if let o = overlay as? TraceOverlay {
+            let r = TraceRenderer(overlay: o)
+            self.renderer = r
+            return r
+        }
+        return MKOverlayRenderer(overlay: overlay)
     }
 
     // MARK: 形状构造
-    /// 把 [0...end] 的点按跳点切成若干连续 polyline（跳点处断开，不画穿城斜线）
-    private func segmentShapes(upTo end: Int, appendCar: Bool) -> [MLNShape] {
+    /// 把 [0...end] 的点按跳点切成若干连续坐标段（跳点处断开，不画穿城斜线）
+    private func segmentCoords(upTo end: Int, appendCar: Bool) -> [[CLLocationCoordinate2D]] {
         guard pts.count > 1, end >= 1 else { return [] }
         let limit = min(end, pts.count - 1)
-        var segs: [MLNShape] = []
+        var segs: [[CLLocationCoordinate2D]] = []
         var cur: [CLLocationCoordinate2D] = [pts[0].coord]
         for i in 1...limit {
             if brokenBefore.contains(i) {
-                if cur.count >= 2 { segs.append(MLNPolylineFeature(coordinates: cur, count: UInt(cur.count))) }
+                if cur.count >= 2 { segs.append(cur) }
                 cur = [pts[i].coord]
             } else {
                 cur.append(pts[i].coord)
@@ -665,30 +696,24 @@ final class ReplayEngine: NSObject, ObservableObject, MLNMapViewDelegate {
            tail.latitude != lastCarCoord.latitude || tail.longitude != lastCarCoord.longitude {
             cur.append(lastCarCoord)
         }
-        if cur.count >= 2 { segs.append(MLNPolylineFeature(coordinates: cur, count: UInt(cur.count))) }
+        if cur.count >= 2 { segs.append(cur) }
         return segs
     }
-    private func fullShape() -> MLNShape? {
-        let segs = segmentShapes(upTo: pts.count - 1, appendCar: false)
-        guard !segs.isEmpty else { return nil }
-        return MLNShapeCollectionFeature(shapes: segs)
-    }
-    private func doneShape() -> MLNShape? {
-        guard doneIdx >= 1, pts.count > 1 else { return nil }
-        let segs = segmentShapes(upTo: doneIdx, appendCar: true)
-        guard !segs.isEmpty else { return nil }
-        return MLNShapeCollectionFeature(shapes: segs)
-    }
-    private func carFeature() -> MLNShape {
-        let f = MLNPointFeature()
-        f.coordinate = lastCarCoord
-        f.attributes = ["heading": lastHeading]
-        return f
-    }
-    private func pushSources() {
-        fullSrc?.shape = fullShape()
-        doneSrc?.shape = doneShape()
-        carSrc?.shape = carFeature()
+    /// 把当前全部绘制状态写进覆盖层并重绘（只重绘可视区域，动画帧不整屏刷）
+    private func pushOverlay() {
+        guard let ov = overlay else { return }
+        ov.segmentsFull = pts.count > 1 ? segmentCoords(upTo: pts.count - 1, appendCar: false) : []
+        ov.segmentsDone = (doneIdx >= 1 && pts.count > 1) ? segmentCoords(upTo: doneIdx, appendCar: true) : []
+        ov.carCoord = lastCarCoord
+        ov.carHeading = lastHeading
+        ov.mapHeading = map?.camera.heading ?? 0
+        ov.style = ReplayStyles.theme(styleName)
+        if let m = map {
+            let vis = MKMapRectIntersection(m.visibleMapRect, ov.boundingMapRect)
+            renderer?.setNeedsDisplay(in: MKMapRectIsNull(vis) ? m.visibleMapRect : vis)
+        } else {
+            renderer?.setNeedsDisplay()
+        }
     }
 
     // MARK: - 高级动画预处理（参照 route-map-studio）
@@ -857,30 +882,11 @@ final class ReplayEngine: NSObject, ObservableObject, MLNMapViewDelegate {
         brokenBefore = outBroken
     }
 
-    private func emptyFeatures() -> MLNShape {
-        return MLNShapeCollectionFeature(shapes: [])
-    }
-
-    /// 生成车头双圈呼吸波纹特征
-    private func pulseFeatures(_ phase: Double) -> MLNShape {
-        func ring(_ p: Double) -> MLNPointFeature {
-            let f = MLNPointFeature()
-            f.coordinate = lastCarCoord
-            f.attributes = ["rr": 16 + 54*p, "ro": 0.75 * pow(1-p, 1.6)]
-            return f
-        }
-        let arr: [MLNShape] = [
-            ring(phase.truncatingRemainder(dividingBy: 1)),
-            ring((phase+0.5).truncatingRemainder(dividingBy: 1))
-        ]
-        return MLNShapeCollectionFeature(shapes: arr)
-    }
-
-    /// 生成轨迹流光（沿已走路线滑动的一段亮线）
-    private func flowFeatures(_ t: Double, km: Double) -> MLNShape {
+    /// 流光段坐标（沿已走路线滑动的一段亮线，按跳点分段；空 = 隐藏）
+    private func flowCoords(_ t: Double, km: Double) -> [[CLLocationCoordinate2D]] {
         let flowLen = max(0.25, total*0.05)
-        guard km > flowLen*0.6, total > 0 else { return MLNShapeCollectionFeature(shapes: []) }
-        var arr: [MLNShape] = []
+        guard km > flowLen*0.6, total > 0 else { return [] }
+        var segs: [[CLLocationCoordinate2D]] = []
         for offset in [0.0, 0.5] {
             let p = ((t/1.6 + offset).truncatingRemainder(dividingBy: 1) + 1).truncatingRemainder(dividingBy: 1)
             let end = p * (km + flowLen*0.5)
@@ -892,15 +898,15 @@ final class ReplayEngine: NSObject, ObservableObject, MLNMapViewDelegate {
                 for dd in dists {
                     let ii = idxAtDist(dd)
                     if lastI >= 0 && brokenBefore.contains(ii) {
-                        if cs.count >= 2 { arr.append(MLNPolylineFeature(coordinates: cs, count: UInt(cs.count))) }
+                        if cs.count >= 2 { segs.append(cs) }
                         cs = []
                     }
                     cs.append(coordAt(dd)); lastI = ii
                 }
-                if cs.count >= 2 { arr.append(MLNPolylineFeature(coordinates: cs, count: UInt(cs.count))) }
+                if cs.count >= 2 { segs.append(cs) }
             }
         }
-        return MLNShapeCollectionFeature(shapes: arr)
+        return segs
     }
 
 
@@ -967,7 +973,7 @@ final class ReplayEngine: NSObject, ObservableObject, MLNMapViewDelegate {
         doneIdx = 0
         lastCarCoord = pts.first?.coord ?? CLLocationCoordinate2D()
         lastHeading = 0
-        pushSources()
+        pushOverlay()
     }
     private func schedule() {
         timer?.invalidate()
@@ -991,7 +997,7 @@ final class ReplayEngine: NSObject, ObservableObject, MLNMapViewDelegate {
         if idx > 0 && !brokenBefore.contains(idx) {
             lastHeading = headingDeg(pts[idx-1].coord, pts[idx].coord)
         }
-        pushSources()
+        pushOverlay()
         playInfo()
         schedule()
     }
@@ -1025,18 +1031,20 @@ final class ReplayEngine: NSObject, ObservableObject, MLNMapViewDelegate {
     func setStyle(_ name: String) {
         guard name != styleName else { return }
         styleName = name
-        map?.styleURL = ReplayStyles.url(name)     // didFinishLoading 里自动重建图层
+        map?.mapType = ReplayStyles.theme(name).mapType
+        overlay?.style = ReplayStyles.theme(name)
+        renderer?.setNeedsDisplay()
     }
     /// 系统深浅模式变化：跟随开启时切到对应默认主题（浅色清新日间 / 深色暗夜青）
     func applySystemMode(_ dark: Bool) {
         systemIsDark = dark
         guard followSystem else { return }
-        setStyle(dark ? "amap-sat" : "amap")
+        setStyle(dark ? "hybrid" : "standard")
     }
     /// 开关"跟随系统"，打开时立即应用当前系统模式
     func setFollowSystem(_ on: Bool) {
         followSystem = on
-        if on { setStyle(systemIsDark ? "amap-sat" : "amap") }
+        if on { setStyle(systemIsDark ? "hybrid" : "standard") }
     }
     @objc private func animFrame() {
         guard animating, !pts.isEmpty else { return }
@@ -1064,15 +1072,14 @@ final class ReplayEngine: NSObject, ObservableObject, MLNMapViewDelegate {
         lastCarCoord = coord
         lastHeading = headingAt(i)
 
-        // ── 车头双圈呼吸波纹 ──
-        pulseSrc?.shape = pulseFeatures(t/1.1)
-        // ── 轨迹流光 ──
-        flowSrc?.shape = flowFeatures(t, km: km)
-        pushSources()
+        // ── 车头双圈呼吸波纹 + 轨迹流光 ──
+        overlay?.pulsePhase = t / 1.1
+        overlay?.flowSegs = flowCoords(t, km: km)
+        pushOverlay()
 
-        // ── 镜头贴地飞行 ──
-        // 巡航：pitch 58° 俯视、zoom 拉近、bearing 跟随平滑航向；
-        // 收尾：pull 缓动拉高回全景（pitch 32°、zoom 回到 fit、bearing 回基准）。
+        // ── 镜头贴地飞行（MapKit：可视宽度驱动缩放，相机距离随宽度线性推拉）──
+        // 巡航：pitch 35° 俯视、可视宽度 = fit×4（约 -2 zoom，封顶 zoom15 等效）、bearing 跟随平滑航向；
+        // 收尾：pull 缓动拉高回全景（pitch 30°、宽度/距离回到 fit、bearing 回基准）。
         if let map = map {
             let introK = easeOutCubic(min(t/introEnd, 1))             // 0→1 俯冲进入
             let pullK = easeInOutCubic(min(max((t-pullStart)/(pullEnd-pullStart),0),1)) // 0→1 拉高
@@ -1080,21 +1087,20 @@ final class ReplayEngine: NSObject, ObservableObject, MLNMapViewDelegate {
             let followBearing = baseBearing + wrap180(camHeading - baseBearing) * 0.75
             let cruiseBearing = baseBearing - 35 + wrap180(followBearing - (baseBearing-35)) * introK
             let bearing = cruiseBearing + wrap180(baseBearing - cruiseBearing) * pullK
-            // 巡航拉远 + 降低俯角，避免贴地放大带来的压迫感；
-            // zoom 统一封顶 15.0：短轨迹 fit 本身可达 17-18，fit-2.0 会贴脸放大，与长轨迹观感不一致
             let cruisePitch = 35.0
-            let cruiseZoom = min(fitCameraZoom - 2.0, 15.0)
             let pitch = (18 + (cruisePitch-18)*introK) + (30-cruisePitch)*pullK
-            let zoom = cruiseZoom + (fitCameraZoom-cruiseZoom)*pullK
-            // look-ahead：镜头中心沿车头行进方向前移，车头落到屏幕下 1/3（高德 App 回放的标志性镜头）
-            let lookAhead = 70.0 * pow(2, 15.0 - zoom)   // zoom 每降 1 级视野翻倍，偏移同步放大
+            // 可视宽度巡航拉远：fit×4 ≈ zoom-2；封顶 zoom15 等效宽度，短轨迹不贴脸
+            let worldW = MKMapRectWorld.size.width
+            let cruiseW = min(fitSpanW * 4, worldW / 32768.0)      // 2^15 = 32768
+            let visW = cruiseW + (fitSpanW - cruiseW) * pullK
+            let dist = fitAlt * visW / max(fitSpanW, 1e-9)
+            // look-ahead：镜头中心沿车头行进方向前移（等价 MapLibre 公式 70m × 2^(15-zoom)）
+            let zoomEquiv = log2(worldW / max(visW, 1e-9))
+            let lookAhead = 70.0 * pow(2, 15.0 - zoomEquiv)
             let ahead = coordAhead(coord, bearingDeg: camHeading, meters: lookAhead)
-            let cam = MLNMapCamera(lookingAtCenter: ahead,
-                                   acrossDistance: 0,
-                                   pitch: CGFloat(pitch),
-                                   heading: CGFloat(bearing))
+            let cam = MKMapCamera(lookingAtCenter: ahead, fromDistance: dist,
+                                  pitch: CGFloat(pitch), heading: CGFloat(bearing))
             map.setCamera(cam, animated: false)
-            map.setZoomLevel(zoom, animated: false)   // 关键：让巡航缩放真正生效，避免贴地放大
             // 收尾末尾恢复全景
             if pullK >= 1 && !didFitBack {
                 didFitBack = true
@@ -1107,17 +1113,14 @@ final class ReplayEngine: NSObject, ObservableObject, MLNMapViewDelegate {
             stopAnim()
             doneIdx = pts.count-1
             lastCarCoord = pts[pts.count-1].coord
-            pulseSrc?.shape = pulseFeatures(0)
-            flowSrc?.shape = emptyFeatures()
-            pushSources()
+            overlay?.pulsePhase = -1
+            overlay?.flowSegs = []
+            pushOverlay()
             if let map = map {
-                // acrossDistance:0 会把相机压到贴地，MapLibre 解析出极端缩放（突然缩小什么都看不见）；
-                // 改用 altitude 精确对应全景 zoom，与拉高阶段的 setZoomLevel 值完全一致，无跳变
-                let alt = MLNAltitudeForZoomLevel(fitCameraZoom, 30, fitCameraCenter.latitude, map.bounds.size)
-                map.setCamera(MLNMapCamera(lookingAtCenter: fitCameraCenter,
-                                           altitude: alt,
-                                           pitch: 30,
-                                           heading: CGFloat(baseBearing)), animated: true)
+                // 收尾相机参数与拉高结束态完全一致（中心/距离/俯角/朝向），无跳变
+                let cam = MKMapCamera(lookingAtCenter: fitCameraCenter, fromDistance: fitAlt,
+                                      pitch: 30, heading: CGFloat(baseBearing))
+                map.setCamera(cam, animated: true)
             }
             info = "动画完成 · 全程 \(fmt(total))"
         }
@@ -1138,21 +1141,21 @@ final class ReplayEngine: NSObject, ObservableObject, MLNMapViewDelegate {
     }
 }
 
-/// MapLibre 地图宿主
+/// MapKit 地图宿主
 struct MapViewHost: UIViewRepresentable {
     @ObservedObject var engine: ReplayEngine
     let track: GPXTrack
 
-    func makeUIView(context: Context) -> MLNMapView {
-        let m = MLNMapView()
+    func makeUIView(context: Context) -> MKMapView {
+        let m = MKMapView()
         m.showsScale = false
         engine.attach(m, track: track)
         return m
     }
-    func updateUIView(_: MLNMapView, context: Context) {}
+    func updateUIView(_: MKMapView, context: Context) {}
 }
 
-/// 主题选择器：浅色 / 深色两组，12 套主题
+/// 风格选择：标准地图 / 卫星影像
 /// 回放页：地图 + HUD
 struct ReplayPlayer: View {
     let track: GPXTrack
