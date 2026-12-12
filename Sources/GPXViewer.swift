@@ -22,16 +22,60 @@ final class GPXLibrary: ObservableObject {
 
     func refresh() {
         GPXDir.ensure()
-        files = ((try? FileManager.default.contentsOfDirectory(
+        let parsed = ((try? FileManager.default.contentsOfDirectory(
             at: GPXDir.url, includingPropertiesForKeys: [.contentModificationDateKey])) ?? [])
             .filter { $0.pathExtension.lowercased() == "gpx" }
-            .sorted { ($0.contentModDate ?? .distantPast) > ($1.contentModDate ?? .distantPast) }
+            .map { (url: $0, date: $0.trackDate) }
+        files = parsed.sorted { a, b in
+            if a.date != b.date { return a.date > b.date }
+            return (a.url.contentModDate ?? .distantPast) > (b.url.contentModDate ?? .distantPast)
+        }.map { $0.url }
     }
 }
 
 private extension URL {
     var contentModDate: Date? {
         (try? resourceValues(forKeys: [.contentModificationDateKey]))?.contentModificationDate
+    }
+    /// 从文件名解析轨迹记录时间（兼容 707 拆分版与 DETAILED 版），解析不到返回 distantPast
+    var trackDate: Date {
+        let name = deletingPathExtension().lastPathComponent
+        let df = DateFormatter()
+        df.locale = Locale(identifier: "en_US_POSIX")
+        // 707 拆分版：2021-11-17 05_54 起点 → 终点
+        if name.count >= 16 {
+            df.dateFormat = "yyyy-MM-dd HH'_'mm"
+            if let d = df.date(from: String(name.prefix(16))) { return d }
+        }
+        // DETAILED 版：DETAILED_20210907_1004_起点_to_终点
+        if name.hasPrefix("DETAILED_"), name.count >= 22 {
+            let st = name.index(name.startIndex, offsetBy: 9)
+            df.dateFormat = "yyyyMMdd'_'HHmm"
+            if let d = df.date(from: String(name[st...].prefix(13))) { return d }
+        }
+        return .distantPast
+    }
+    /// 拆出起点/终点地名，兼容 707 版「yyyy-MM-dd HH_mm 起点 → 终点」与 DETAILED 版「DETAILED_日期_起点_to_终点」
+    var routeEndpoints: (from: String, to: String) {
+        let name = deletingPathExtension().lastPathComponent
+        // 707 版：前 16 字符是日期时间，第 17 位是空格，其后到箭头为起点
+        if name.count > 17 {
+            let head = String(name.prefix(16))
+            if head.contains("-") && head.contains("_") && head.contains(" "),
+               let r = name.range(of: " → ") {
+                let s = name.index(name.startIndex, offsetBy: 17)
+                return (String(name[s..<r.lowerBound]), String(name[r.upperBound...]))
+            }
+        }
+        // DETAILED 版：DETAILED_20210907_1004_起点_to_终点
+        if name.hasPrefix("DETAILED_"), let r = name.range(of: "_to_") {
+            let head = String(name[..<r.lowerBound])
+            if head.count > 23 {
+                let s = head.index(head.startIndex, offsetBy: 23)
+                return (String(head[s...]), String(name[r.upperBound...]))
+            }
+        }
+        return (name, "")
     }
 }
 
@@ -68,18 +112,37 @@ struct GPXListView: View {
             } else {
                 List(lib.files, id: \.self) { f in
                     Button { viewing = f } label: {
-                        HStack {
+                        HStack(alignment: .top, spacing: 8) {
                             Image(systemName: "point.topleft.down.curvedto.point.bottomright.up")
-                                .foregroundColor(.blue)
-                            VStack(alignment: .leading, spacing: 2) {
-                                Text(f.deletingPathExtension().lastPathComponent)
-                                    .font(.subheadline).lineLimit(1)
-                                Text("\(fmtSize(f)) · \(fmtDate(f))")
+                                .foregroundColor(.blue).padding(.top, 2)
+                            VStack(alignment: .leading, spacing: 4) {
+                                let ep = f.routeEndpoints
+                                if ep.to.isEmpty {
+                                    Text(ep.from)
+                                        .font(.subheadline).lineLimit(2)
+                                } else {
+                                    HStack(alignment: .firstTextBaseline, spacing: 6) {
+                                        Image(systemName: "circle.fill")
+                                            .font(.caption2).foregroundColor(.green)
+                                            .frame(width: 14, alignment: .center)
+                                        Text(ep.from)
+                                            .font(.subheadline).lineLimit(2).foregroundColor(.primary)
+                                    }
+                                    HStack(alignment: .firstTextBaseline, spacing: 6) {
+                                        Image(systemName: "mappin.circle.fill")
+                                            .font(.caption2).foregroundColor(.red)
+                                            .frame(width: 14, alignment: .center)
+                                        Text(ep.to)
+                                            .font(.subheadline).lineLimit(2).foregroundColor(.primary)
+                                    }
+                                }
+                                Text("\(fmtDate(f)) · \(fmtSize(f))")
                                     .font(.caption2).foregroundColor(.secondary)
                             }
                             Spacer()
-                            Image(systemName: "play.circle").foregroundColor(.blue)
+                            Image(systemName: "play.circle").foregroundColor(.blue).padding(.top, 2)
                         }
+                        .padding(.vertical, 2)
                     }
                 }
             }
@@ -111,8 +174,10 @@ struct GPXListView: View {
         return b > 1024*1024 ? String(format: "%.1f MB", Double(b)/1048576) : "\(b/1024) KB"
     }
     private func fmtDate(_ u: URL) -> String {
+        let d = u.trackDate
+        if d == .distantPast { return "无时间" }
         let f = DateFormatter(); f.dateFormat = "MM-dd HH:mm"
-        return f.string(from: u.contentModDate ?? .distantPast)
+        return f.string(from: d)
     }
 }
 
@@ -586,7 +651,7 @@ final class ReplayEngine: NSObject, ObservableObject, MLNMapViewDelegate {
     @Published var playing = false
     @Published var animating = false
     @Published var mult = 1
-    @Published var animDur = 10
+    @Published var animDur = 20
     @Published var styleName = "cyan"
     @Published var followSystem = true
     private var systemIsDark = false
@@ -894,7 +959,7 @@ final class ReplayEngine: NSObject, ObservableObject, MLNMapViewDelegate {
     }
     private func segMs(_ i: Int) -> Double {
         if i + 1 < pts.count, let t0 = pts[i].t, let t1 = pts[i+1].t {
-            return max(t1.timeIntervalSince(t0) * 1000, 200)
+            return max(t1.timeIntervalSince(t0) * 1000, 600)
         }
         return 1000
     }
@@ -1035,8 +1100,8 @@ final class ReplayEngine: NSObject, ObservableObject, MLNMapViewDelegate {
             let cruiseBearing = baseBearing - 35 + wrap180(followBearing - (baseBearing-35)) * introK
             let bearing = cruiseBearing + wrap180(baseBearing - cruiseBearing) * pullK
             // 巡航拉远 + 降低俯角，避免贴地放大带来的压迫感
-            let cruisePitch = 42.0
-            let cruiseZoom = fitCameraZoom - 1.3
+            let cruisePitch = 35.0
+            let cruiseZoom = fitCameraZoom - 2.0
             let pitch = (18 + (cruisePitch-18)*introK) + (32-cruisePitch)*pullK
             let zoom = ((fitCameraZoom-2.0) + (cruiseZoom-(fitCameraZoom-2.0))*introK) + (fitCameraZoom-cruiseZoom)*pullK
             let cam = MLNMapCamera(lookingAtCenter: coord,
@@ -1044,6 +1109,7 @@ final class ReplayEngine: NSObject, ObservableObject, MLNMapViewDelegate {
                                    pitch: CGFloat(pitch),
                                    heading: CGFloat(bearing))
             map.setCamera(cam, animated: false)
+            map.setZoomLevel(zoom, animated: false)   // 关键：让巡航缩放真正生效，避免贴地放大
             // 收尾末尾恢复全景
             if pullK >= 1 && !didFitBack {
                 didFitBack = true
@@ -1181,13 +1247,13 @@ struct ReplayPlayer: View {
                 hudButton(engine.animating ? "停止" : "动画", bg: kOrange) {
                     engine.toggleAnim()
                 }
-                ForEach([1, 2, 4, 8], id: \.self) { x in
+                ForEach([1, 2, 4], id: \.self) { x in
                     chip("\(x)x", on: engine.mult == x, onColor: kBlue) { engine.setMult(x) }
                 }
             }
             HStack(spacing: 8) {
                 Text("动画时长").font(.caption).foregroundColor(.secondary)
-                ForEach([10, 20, 40, 90], id: \.self) { d in
+                ForEach([20, 40, 90, 180], id: \.self) { d in
                     chip("\(d)s", on: engine.animDur == d, onColor: kOrange) {
                         engine.setDur(d)
                     }
