@@ -3,17 +3,11 @@ options:
   bundleIdPrefix: com.zhudong
   deploymentTarget:
     iOS: "15.0"
-packages:
-  MapLibre:
-    url: https://github.com/maplibre/maplibre-gl-native-distribution
-    from: 6.0.0
 targets:
   AmapHarvest:
     type: application
     platform: iOS
     sources: [Sources]
-    dependencies:
-      - package: MapLibre
     settings:
       base:
         SWIFT_VERSION: 5.0
