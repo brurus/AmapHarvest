@@ -325,21 +325,23 @@ struct ReplayStyle {
 }
 
 enum ReplayStyles {
+    // wprd 通道 scl=2 → 512×512 高清瓦片（webrd 只有 256，3x 屏上发糊）
+    // 512px 纹理覆盖与 256 相同地理范围，tileSize 仍写 256，渲染器按原生分辨率采样
     static let roadTiles = [
-        "https://webrd01.is.autonavi.com/appmaptile?lang=zh_cn&size=1&scale=1&style=8&x={x}&y={y}&z={z}",
-        "https://webrd02.is.autonavi.com/appmaptile?lang=zh_cn&size=1&scale=1&style=8&x={x}&y={y}&z={z}",
-        "https://webrd03.is.autonavi.com/appmaptile?lang=zh_cn&size=1&scale=1&style=8&x={x}&y={y}&z={z}",
-        "https://webrd04.is.autonavi.com/appmaptile?lang=zh_cn&size=1&scale=1&style=8&x={x}&y={y}&z={z}"]
+        "https://wprd01.is.autonavi.com/appmaptile?lang=zh_cn&size=1&scl=2&style=7&x={x}&y={y}&z={z}",
+        "https://wprd02.is.autonavi.com/appmaptile?lang=zh_cn&size=1&scl=2&style=7&x={x}&y={y}&z={z}",
+        "https://wprd03.is.autonavi.com/appmaptile?lang=zh_cn&size=1&scl=2&style=7&x={x}&y={y}&z={z}",
+        "https://wprd04.is.autonavi.com/appmaptile?lang=zh_cn&size=1&scl=2&style=7&x={x}&y={y}&z={z}"]
     static let satTiles = [
         "https://webst01.is.autonavi.com/appmaptile?style=6&x={x}&y={y}&z={z}",
         "https://webst02.is.autonavi.com/appmaptile?style=6&x={x}&y={y}&z={z}",
         "https://webst03.is.autonavi.com/appmaptile?style=6&x={x}&y={y}&z={z}",
         "https://webst04.is.autonavi.com/appmaptile?style=6&x={x}&y={y}&z={z}"]
     static let roadOverlayTiles = [
-        "https://webst01.is.autonavi.com/appmaptile?style=8&x={x}&y={y}&z={z}",
-        "https://webst02.is.autonavi.com/appmaptile?style=8&x={x}&y={y}&z={z}",
-        "https://webst03.is.autonavi.com/appmaptile?style=8&x={x}&y={y}&z={z}",
-        "https://webst04.is.autonavi.com/appmaptile?style=8&x={x}&y={y}&z={z}"]
+        "https://wprd01.is.autonavi.com/appmaptile?lang=zh_cn&size=1&scl=2&style=8&x={x}&y={y}&z={z}",
+        "https://wprd02.is.autonavi.com/appmaptile?lang=zh_cn&size=1&scl=2&style=8&x={x}&y={y}&z={z}",
+        "https://wprd03.is.autonavi.com/appmaptile?lang=zh_cn&size=1&scl=2&style=8&x={x}&y={y}&z={z}",
+        "https://wprd04.is.autonavi.com/appmaptile?lang=zh_cn&size=1&scl=2&style=8&x={x}&y={y}&z={z}"]
 
     static let all: [ReplayStyle] = [
         ReplayStyle(id: "amap", label: "高德地图", dark: false,
