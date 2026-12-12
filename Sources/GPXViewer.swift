@@ -321,21 +321,21 @@ struct ReplayStyle {
     let accent: UIColor          // 轨迹主色 / HUD 强调色
     let halo: UIColor            // 轨迹光晕色
     let ghostColor: String       // 未走底线色
-    let glow: Bool               // 卫星深底用发光画法，标准浅底用描边画法
 
     var ghost: UIColor { UIColor(hex: ghostColor) }
 }
 
 enum ReplayStyles {
+    // 标准 / 卫星两种底图共用同一套轨迹画法与配色（蓝主色 + 浅蓝光晕），观感完全一致
     static let all: [ReplayStyle] = [
         ReplayStyle(id: "standard", label: "标准地图", dark: false, mapType: .standard,
             accent: UIColor(red: 22/255, green: 119/255, blue: 255/255, alpha: 1),
             halo: UIColor(red: 79/255, green: 168/255, blue: 255/255, alpha: 1),
-            ghostColor: "#1a5fb8", glow: false),
+            ghostColor: "#1a5fb8"),
         ReplayStyle(id: "hybrid", label: "卫星影像", dark: true, mapType: .hybrid,
-            accent: UIColor(red: 0, green: 229/255, blue: 255/255, alpha: 1),
-            halo: UIColor(red: 0, green: 144/255, blue: 255/255, alpha: 1),
-            ghostColor: "#00c8e0", glow: true),
+            accent: UIColor(red: 22/255, green: 119/255, blue: 255/255, alpha: 1),
+            halo: UIColor(red: 79/255, green: 168/255, blue: 255/255, alpha: 1),
+            ghostColor: "#1a5fb8"),
     ]
 
     static func theme(_ id: String) -> ReplayStyle {
@@ -392,7 +392,7 @@ final class TraceOverlay: NSObject, MKOverlay {
     }
 }
 
-/// 统一绘制：幽灵全程线 → 已走光晕/芯线 → 流光 → 双圈波纹 → 车头光斑/三角
+/// 统一绘制：幽灵全程线 → 已走光晕/芯线 → 流光 → 双圈波纹 → 车头光斑/圆标
 /// 坐标系：context 单位 = map point，屏幕像素宽度 = 期望pt / zoomScale
 final class TraceRenderer: MKOverlayPathRenderer {
     private let ov: TraceOverlay
@@ -425,31 +425,20 @@ final class TraceRenderer: MKOverlayPathRenderer {
         // ── 幽灵全程线 ──
         if !ov.segmentsFull.isEmpty {
             context.addPath(path(of: ov.segmentsFull))
-            context.setStrokeColor(st.ghost.withAlphaComponent(st.glow ? 0.32 : 0.5).cgColor)
+            context.setStrokeColor(st.ghost.withAlphaComponent(0.5).cgColor)
             context.setLineWidth(3 / zs)
             context.strokePath()
         }
-        // ── 已走线：光晕（多层描边伪发光）+ 芯线 ──
+        // ── 已走线：光晕描边 + 芯线（标准/卫星统一画法）──
         if !ov.segmentsDone.isEmpty {
             let p = path(of: ov.segmentsDone)
-            if st.glow {
-                // 卫星深底：宽光晕三层渐隐 + 亮芯
-                for (w, a) in [(14.0, 0.18), (10.0, 0.35), (7.5, 0.7)] {
-                    context.addPath(p)
-                    context.setStrokeColor(st.halo.withAlphaComponent(a).cgColor)
-                    context.setLineWidth(w / zs)
-                    context.strokePath()
-                }
-            } else {
-                // 标准浅底：半透明光晕描边
-                context.addPath(p)
-                context.setStrokeColor(st.halo.withAlphaComponent(0.45).cgColor)
-                context.setLineWidth(9 / zs)
-                context.strokePath()
-            }
+            context.addPath(p)
+            context.setStrokeColor(st.halo.withAlphaComponent(0.45).cgColor)
+            context.setLineWidth(9 / zs)
+            context.strokePath()
             context.addPath(p)
             context.setStrokeColor(st.accent.cgColor)
-            context.setLineWidth((st.glow ? 6 : 5.5) / zs)
+            context.setLineWidth(5.5 / zs)
             context.strokePath()
         }
         // ── 流光（沿已走路线滑动的一段亮线，带光晕）──
@@ -482,31 +471,21 @@ final class TraceRenderer: MKOverlayPathRenderer {
                 context.strokeEllipse(in: r)
             }
         }
-        // ── 车头三角（朝上，随航向-相机朝向旋转；map point 空间 y 向南，与屏幕同向）──
-        context.saveGState()
-        context.translateBy(x: carPt.x, y: carPt.y)
-        context.rotate(by: CGFloat((ov.carHeading - ov.mapHeading) * .pi / 180))
-        let tri = CGMutablePath()
-        tri.move(to: CGPoint(x: 0, y: -11/zs))
-        tri.addLine(to: CGPoint(x: 10/zs, y: 10/zs))
-        tri.addLine(to: CGPoint(x: 0, y: 4/zs))
-        tri.addLine(to: CGPoint(x: -10/zs, y: 10/zs))
-        tri.closeSubpath()
-        context.addPath(tri)
+        // ── 车头圆标（白底彩边实心圆；圆形不随航向旋转，缩放手势下观感稳定）──
+        let cr = 8.0 / zs
+        let crect = CGRect(x: carPt.x-cr, y: carPt.y-cr, width: 2*cr, height: 2*cr)
         context.setFillColor(UIColor.white.cgColor)
-        context.fillPath()
-        context.addPath(tri)
+        context.fillEllipse(in: crect)
         context.setStrokeColor(st.accent.cgColor)
-        context.setLineWidth(2 / zs)
-        context.strokePath()
-        context.restoreGState()
+        context.setLineWidth(3 / zs)
+        context.strokeEllipse(in: crect)
     }
 }
 
 /// 双模式回放引擎（MapKit 系统底图 + 自绘轨迹层）：
 /// - 动画：CADisplayLink 逐帧，发光轨迹按里程平滑生长 + 车头插值滑行
 /// - 播放：Timer 按真实时间轴逐点步进（x1/x2/x4/x8）
-/// - 轨迹层：TraceOverlay + TraceRenderer（幽灵线 → 光晕/芯线 → 流光 → 波纹 → 车头三角）
+/// - 轨迹层：TraceOverlay + TraceRenderer（幽灵线 → 光晕/芯线 → 流光 → 波纹 → 车头圆标）
 final class ReplayEngine: NSObject, ObservableObject, MKMapViewDelegate {
     @Published var info = ""
     @Published var playing = false
@@ -515,6 +494,7 @@ final class ReplayEngine: NSObject, ObservableObject, MKMapViewDelegate {
     @Published var animDur = 20
     @Published var styleName = "standard"
     @Published var followSystem = true
+    @Published var curSpeedKmh: Int = -1            // 实时车速（km/h），-1 = 无数据
     private var systemIsDark = false
 
     private struct P {
@@ -939,6 +919,19 @@ final class ReplayEngine: NSObject, ObservableObject, MKMapViewDelegate {
         guard i >= 0, i < pts.count, let t = pts[i].t else { return "" }
         return " · " + timeFmt.string(from: t)
     }
+
+    /// 实时车速 km/h：优先 GPX `<speed>`（m/s，高德源数据 km/h 换算存储）；
+    /// 缺失时用邻点距离/时间实测兜底；跳点段速度归零（瞬移不算车速）
+    private func speedAt(_ i: Int) -> Int {
+        guard i >= 0, i < pts.count else { return -1 }
+        if let s = pts[i].spd { return Int((s * 3.6).rounded()) }
+        guard i > 0, !brokenBefore.contains(i),
+              let t0 = pts[i-1].t, let t1 = pts[i].t else { return -1 }
+        let dt = t1.timeIntervalSince(t0)
+        guard dt > 0.2 else { return -1 }
+        let v = hav(pts[i-1].coord, pts[i].coord) / dt * 3.6
+        return Int(v.rounded())
+    }
     private func segMs(_ i: Int) -> Double {
         if i + 1 < pts.count, let t0 = pts[i].t, let t1 = pts[i+1].t {
             return max(t1.timeIntervalSince(t0) * 1000, 600)
@@ -973,6 +966,7 @@ final class ReplayEngine: NSObject, ObservableObject, MKMapViewDelegate {
         doneIdx = 0
         lastCarCoord = pts.first?.coord ?? CLLocationCoordinate2D()
         lastHeading = 0
+        curSpeedKmh = speedAt(0)
         pushOverlay()
     }
     private func schedule() {
@@ -994,6 +988,7 @@ final class ReplayEngine: NSObject, ObservableObject, MKMapViewDelegate {
         idx += 1
         doneIdx = idx
         lastCarCoord = pts[idx].coord
+        curSpeedKmh = speedAt(idx)
         if idx > 0 && !brokenBefore.contains(idx) {
             lastHeading = headingDeg(pts[idx-1].coord, pts[idx].coord)
         }
@@ -1071,6 +1066,7 @@ final class ReplayEngine: NSObject, ObservableObject, MKMapViewDelegate {
         doneIdx = min(i, pts.count-1)
         lastCarCoord = coord
         lastHeading = headingAt(i)
+        curSpeedKmh = speedAt(min(i, pts.count-1))
 
         // ── 车头双圈呼吸波纹 + 轨迹流光 ──
         overlay?.pulsePhase = t / 1.1
@@ -1181,6 +1177,9 @@ struct ReplayPlayer: View {
                 ForEach([1, 2, 4], id: \.self) { x in
                     chip("\(x)x", on: engine.mult == x, onColor: kBlue) { engine.setMult(x) }
                 }
+                if engine.curSpeedKmh >= 0 {
+                    speedBadge(engine.curSpeedKmh, accent: kOrange)
+                }
             }
             HStack(spacing: 8) {
                 Text("动画时长").font(.caption).foregroundColor(.secondary)
@@ -1224,5 +1223,14 @@ struct ReplayPlayer: View {
                 .padding(.horizontal, 10).padding(.vertical, 5)
                 .background(on ? Color(onColor) : Color(.systemGray5)).cornerRadius(6)
         }
+    }
+
+    /// 实时车速徽章：等宽数字防跳动，橙底白字
+    private func speedBadge(_ kmh: Int, accent: UIColor) -> some View {
+        Text("\(kmh) km/h")
+            .font(.system(.caption, design: .monospaced)).bold()
+            .foregroundColor(.white)
+            .padding(.horizontal, 10).padding(.vertical, 5)
+            .background(Color(accent)).cornerRadius(6)
     }
 }
