@@ -411,7 +411,7 @@ final class TraceRenderer: MKOverlayPathRenderer {
         for seg in segs {
             guard seg.count >= 2 else { continue }
             p.move(to: pt(seg[0]))
-            p.addLines(to: seg.dropFirst().map { pt($0) })
+            p.addLines(between: seg.dropFirst().map { pt($0) })
         }
         return p
     }
@@ -709,8 +709,8 @@ final class ReplayEngine: NSObject, ObservableObject, MKMapViewDelegate {
         ov.mapHeading = map?.camera.heading ?? 0
         ov.style = ReplayStyles.theme(styleName)
         if let m = map {
-            let vis = MKMapRectIntersection(m.visibleMapRect, ov.boundingMapRect)
-            renderer?.setNeedsDisplay(in: MKMapRectIsNull(vis) ? m.visibleMapRect : vis)
+            let vis = m.visibleMapRect.intersection(ov.boundingMapRect)
+            renderer?.setNeedsDisplay(vis.isNull ? m.visibleMapRect : vis)
         } else {
             renderer?.setNeedsDisplay()
         }
@@ -1090,7 +1090,7 @@ final class ReplayEngine: NSObject, ObservableObject, MKMapViewDelegate {
             let cruisePitch = 35.0
             let pitch = (18 + (cruisePitch-18)*introK) + (30-cruisePitch)*pullK
             // 可视宽度巡航拉远：fit×4 ≈ zoom-2；封顶 zoom15 等效宽度，短轨迹不贴脸
-            let worldW = MKMapRectWorld.size.width
+            let worldW = MKMapRect.world.size.width
             let cruiseW = min(fitSpanW * 4, worldW / 32768.0)      // 2^15 = 32768
             let visW = cruiseW + (fitSpanW - cruiseW) * pullK
             let dist = fitAlt * visW / max(fitSpanW, 1e-9)
