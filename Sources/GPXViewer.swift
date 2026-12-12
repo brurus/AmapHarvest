@@ -310,252 +310,136 @@ struct GPXPlayerView: View {
 // MARK: - 地图风格系统（12 套主题，深浅两组；参照 route-map-studio 配色）
 
 /// 单套主题的全部配色与画法参数
-struct ReplayTheme {
+/// 高德栅格底图风格（appmaptile 公开瓦片服务）：
+/// - "amap"     标准路网图（含地名注记），浅底
+/// - "amap-sat" 卫星影像 + 路网注记叠加，深底
+/// 高德瓦片按 GCJ02 切片，轨迹坐标直画 → 底图与轨迹零偏移完美贴合
+struct ReplayStyle {
     let id: String
     let label: String
     let dark: Bool
-    let bg, res, green, water, waterEdge, waterway: UIColor
-    let roadMinor, roadMajor, roadGlow, highway, rail: UIColor
-    let building: (UIColor, UIColor, UIColor)
-    let buildingOpacity: Double
-    let buildingOutline: String?      // 楼块地面描边色（线框感），nil 表示不画
-    let accent: UIColor               // 轨迹主色 / HUD 强调色
-    let halo: UIColor                 // 轨迹光晕色
-    let flat: Bool                    // 无发光：描边实线画法
-    let roadCase: String?             // 主干道描边色
-    let traceCase: String?            // 轨迹描边色 / 未走虚线色
-    let buildingScale: Double         // 楼高倍率
-    let grid: String?                 // 地面网格色
+    let accent: UIColor          // 轨迹主色 / HUD 强调色
+    let halo: UIColor            // 轨迹光晕色
+    let ghostColor: String       // 未走底线色
+    let glow: Bool               // 卫星深底用发光画法，标准浅底用描边画法
 }
 
 enum ReplayStyles {
-    // 锁版本，保证重复渲染同一份瓦片数据
-    static let tilesetURL = "https://tiles.openfreemap.org/planet/20261101_080013_pt/{z}/{x}/{y}.pbf"
-    static let glyphsURL = "https://tiles.openfreemap.org/fonts/{fontstack}/{range}.pbf"
-    static let attribution = "© OpenStreetMap contributors"
+    static let roadTiles = [
+        "https://webrd01.is.autonavi.com/appmaptile?lang=zh_cn&size=1&scale=1&style=8&x={x}&y={y}&z={z}",
+        "https://webrd02.is.autonavi.com/appmaptile?lang=zh_cn&size=1&scale=1&style=8&x={x}&y={y}&z={z}",
+        "https://webrd03.is.autonavi.com/appmaptile?lang=zh_cn&size=1&scale=1&style=8&x={x}&y={y}&z={z}",
+        "https://webrd04.is.autonavi.com/appmaptile?lang=zh_cn&size=1&scale=1&style=8&x={x}&y={y}&z={z}"]
+    static let satTiles = [
+        "https://webst01.is.autonavi.com/appmaptile?style=6&x={x}&y={y}&z={z}",
+        "https://webst02.is.autonavi.com/appmaptile?style=6&x={x}&y={y}&z={z}",
+        "https://webst03.is.autonavi.com/appmaptile?style=6&x={x}&y={y}&z={z}",
+        "https://webst04.is.autonavi.com/appmaptile?style=6&x={x}&y={y}&z={z}"]
+    static let roadOverlayTiles = [
+        "https://webst01.is.autonavi.com/appmaptile?style=8&x={x}&y={y}&z={z}",
+        "https://webst02.is.autonavi.com/appmaptile?style=8&x={x}&y={y}&z={z}",
+        "https://webst03.is.autonavi.com/appmaptile?style=8&x={x}&y={y}&z={z}",
+        "https://webst04.is.autonavi.com/appmaptile?style=8&x={x}&y={y}&z={z}"]
 
-    static let all: [ReplayTheme] = [
-        ReplayTheme(id: "cyan", label: "暗夜青", dark: true,
-            bg: UIColor(red: 3/255, green: 6/255, blue: 12/255, alpha: 1), res: UIColor(red: 16/255, green: 24/255, blue: 37/255, alpha: 1), green: UIColor(red: 6/255, green: 21/255, blue: 15/255, alpha: 1), water: UIColor(red: 6/255, green: 25/255, blue: 44/255, alpha: 1), waterEdge: UIColor(red: 17/255, green: 70/255, blue: 110/255, alpha: 1), waterway: UIColor(red: 13/255, green: 53/255, blue: 86/255, alpha: 1),
-            roadMinor: UIColor(red: 21/255, green: 34/255, blue: 54/255, alpha: 1), roadMajor: UIColor(red: 33/255, green: 64/255, blue: 95/255, alpha: 1), roadGlow: UIColor(red: 14/255, green: 42/255, blue: 70/255, alpha: 1), highway: UIColor(red: 44/255, green: 90/255, blue: 131/255, alpha: 1), rail: UIColor(red: 27/255, green: 42/255, blue: 62/255, alpha: 1),
-            building: (UIColor(red: 10/255, green: 20/255, blue: 36/255, alpha: 1), UIColor(red: 16/255, green: 35/255, blue: 61/255, alpha: 1), UIColor(red: 23/255, green: 55/255, blue: 92/255, alpha: 1)), buildingOpacity: 0.88, buildingOutline: nil,
-            accent: UIColor(red: 0/255, green: 242/255, blue: 254/255, alpha: 1), halo: UIColor(red: 0/255, green: 144/255, blue: 255/255, alpha: 1), flat: false, roadCase: nil, traceCase: nil,
-            buildingScale: 1.0, grid: nil),
-        ReplayTheme(id: "neon", label: "赛博霓虹", dark: true,
-            bg: UIColor(red: 7/255, green: 3/255, blue: 15/255, alpha: 1), res: UIColor(red: 13/255, green: 6/255, blue: 25/255, alpha: 1), green: UIColor(red: 10/255, green: 10/255, blue: 28/255, alpha: 1), water: UIColor(red: 10/255, green: 11/255, blue: 46/255, alpha: 1), waterEdge: UIColor(red: 59/255, green: 42/255, blue: 154/255, alpha: 1), waterway: UIColor(red: 37/255, green: 26/255, blue: 112/255, alpha: 1),
-            roadMinor: UIColor(red: 29/255, green: 16/255, blue: 54/255, alpha: 1), roadMajor: UIColor(red: 90/255, green: 31/255, blue: 120/255, alpha: 1), roadGlow: UIColor(red: 58/255, green: 15/255, blue: 85/255, alpha: 1), highway: UIColor(red: 0/255, green: 184/255, blue: 212/255, alpha: 1), rail: UIColor(red: 42/255, green: 24/255, blue: 70/255, alpha: 1),
-            building: (UIColor(red: 18/255, green: 10/255, blue: 34/255, alpha: 1), UIColor(red: 38/255, green: 16/255, blue: 63/255, alpha: 1), UIColor(red: 70/255, green: 23/255, blue: 106/255, alpha: 1)), buildingOpacity: 0.90, buildingOutline: nil,
-            accent: UIColor(red: 255/255, green: 43/255, blue: 214/255, alpha: 1), halo: UIColor(red: 138/255, green: 43/255, blue: 255/255, alpha: 1), flat: false, roadCase: nil, traceCase: nil,
-            buildingScale: 1.0, grid: "#2c1450"),
-        ReplayTheme(id: "holo", label: "全息线框", dark: true,
-            bg: UIColor(red: 1/255, green: 8/255, blue: 6/255, alpha: 1), res: UIColor(red: 2/255, green: 12/255, blue: 9/255, alpha: 1), green: UIColor(red: 2/255, green: 16/255, blue: 8/255, alpha: 1), water: UIColor(red: 2/255, green: 20/255, blue: 24/255, alpha: 1), waterEdge: UIColor(red: 15/255, green: 90/255, blue: 85/255, alpha: 1), waterway: UIColor(red: 10/255, green: 61/255, blue: 58/255, alpha: 1),
-            roadMinor: UIColor(red: 11/255, green: 42/255, blue: 32/255, alpha: 1), roadMajor: UIColor(red: 22/255, green: 96/255, blue: 74/255, alpha: 1), roadGlow: UIColor(red: 10/255, green: 58/255, blue: 42/255, alpha: 1), highway: UIColor(red: 34/255, green: 160/255, blue: 122/255, alpha: 1), rail: UIColor(red: 14/255, green: 51/255, blue: 38/255, alpha: 1),
-            building: (UIColor(red: 3/255, green: 20/255, blue: 15/255, alpha: 1), UIColor(red: 6/255, green: 58/255, blue: 42/255, alpha: 1), UIColor(red: 11/255, green: 106/255, blue: 76/255, alpha: 1)), buildingOpacity: 0.35, buildingOutline: "#1fdc9a",
-            accent: UIColor(red: 57/255, green: 255/255, blue: 176/255, alpha: 1), halo: UIColor(red: 0/255, green: 255/255, blue: 156/255, alpha: 1), flat: false, roadCase: nil, traceCase: nil,
-            buildingScale: 1.0, grid: "#0b3426"),
-        ReplayTheme(id: "blueprint", label: "工程蓝图", dark: true,
-            bg: UIColor(red: 10/255, green: 35/255, blue: 64/255, alpha: 1), res: UIColor(red: 12/255, green: 39/255, blue: 71/255, alpha: 1), green: UIColor(red: 13/255, green: 43/255, blue: 74/255, alpha: 1), water: UIColor(red: 8/255, green: 28/255, blue: 53/255, alpha: 1), waterEdge: UIColor(red: 143/255, green: 180/255, blue: 224/255, alpha: 1), waterway: UIColor(red: 111/255, green: 151/255, blue: 200/255, alpha: 1),
-            roadMinor: UIColor(red: 51/255, green: 88/255, blue: 138/255, alpha: 1), roadMajor: UIColor(red: 156/255, green: 187/255, blue: 230/255, alpha: 1), roadGlow: UIColor(red: 26/255, green: 63/255, blue: 110/255, alpha: 1), highway: UIColor(red: 230/255, green: 240/255, blue: 255/255, alpha: 1), rail: UIColor(red: 90/255, green: 127/255, blue: 174/255, alpha: 1),
-            building: (UIColor(red: 14/255, green: 44/255, blue: 80/255, alpha: 1), UIColor(red: 22/255, green: 58/255, blue: 102/255, alpha: 1), UIColor(red: 31/255, green: 75/255, blue: 128/255, alpha: 1)), buildingOpacity: 0.55, buildingOutline: "#7fa3d6",
-            accent: UIColor(red: 255/255, green: 138/255, blue: 61/255, alpha: 1), halo: UIColor(red: 255/255, green: 106/255, blue: 0/255, alpha: 1), flat: false, roadCase: nil, traceCase: nil,
-            buildingScale: 1.0, grid: "#16375e"),
-        ReplayTheme(id: "xhs", label: "暗夜朱砂", dark: true,
-            bg: UIColor(red: 10/255, green: 5/255, blue: 6/255, alpha: 1), res: UIColor(red: 18/255, green: 8/255, blue: 9/255, alpha: 1), green: UIColor(red: 11/255, green: 10/255, blue: 8/255, alpha: 1), water: UIColor(red: 14/255, green: 10/255, blue: 18/255, alpha: 1), waterEdge: UIColor(red: 58/255, green: 26/255, blue: 34/255, alpha: 1), waterway: UIColor(red: 42/255, green: 18/255, blue: 24/255, alpha: 1),
-            roadMinor: UIColor(red: 30/255, green: 16/255, blue: 18/255, alpha: 1), roadMajor: UIColor(red: 74/255, green: 28/255, blue: 36/255, alpha: 1), roadGlow: UIColor(red: 48/255, green: 12/255, blue: 20/255, alpha: 1), highway: UIColor(red: 122/255, green: 42/255, blue: 54/255, alpha: 1), rail: UIColor(red: 36/255, green: 18/255, blue: 26/255, alpha: 1),
-            building: (UIColor(red: 20/255, green: 10/255, blue: 12/255, alpha: 1), UIColor(red: 42/255, green: 18/255, blue: 22/255, alpha: 1), UIColor(red: 74/255, green: 26/255, blue: 34/255, alpha: 1)), buildingOpacity: 0.90, buildingOutline: nil,
-            accent: UIColor(red: 255/255, green: 36/255, blue: 66/255, alpha: 1), halo: UIColor(red: 255/255, green: 36/255, blue: 66/255, alpha: 1), flat: false, roadCase: nil, traceCase: nil,
-            buildingScale: 1.0, grid: nil),
-        ReplayTheme(id: "day", label: "清新日间", dark: false,
-            bg: UIColor(red: 238/255, green: 241/255, blue: 244/255, alpha: 1), res: UIColor(red: 230/255, green: 233/255, blue: 238/255, alpha: 1), green: UIColor(red: 207/255, green: 232/255, blue: 196/255, alpha: 1), water: UIColor(red: 169/255, green: 211/255, blue: 242/255, alpha: 1), waterEdge: UIColor(red: 140/255, green: 192/255, blue: 230/255, alpha: 1), waterway: UIColor(red: 169/255, green: 211/255, blue: 242/255, alpha: 1),
-            roadMinor: UIColor(red: 255/255, green: 255/255, blue: 255/255, alpha: 1), roadMajor: UIColor(red: 255/255, green: 255/255, blue: 255/255, alpha: 1), roadGlow: UIColor(red: 208/255, green: 214/255, blue: 222/255, alpha: 1), highway: UIColor(red: 255/255, green: 224/255, blue: 138/255, alpha: 1), rail: UIColor(red: 195/255, green: 202/255, blue: 211/255, alpha: 1),
-            building: (UIColor(red: 227/255, green: 230/255, blue: 235/255, alpha: 1), UIColor(red: 215/255, green: 220/255, blue: 227/255, alpha: 1), UIColor(red: 201/255, green: 208/255, blue: 218/255, alpha: 1)), buildingOpacity: 0.95, buildingOutline: nil,
-            accent: UIColor(red: 47/255, green: 124/255, blue: 246/255, alpha: 1), halo: UIColor(red: 47/255, green: 124/255, blue: 246/255, alpha: 1), flat: true, roadCase: "#d0d6de", traceCase: "#ffffff",
-            buildingScale: 1.0, grid: nil),
-        ReplayTheme(id: "mini", label: "微缩模型", dark: false,
-            bg: UIColor(red: 223/255, green: 232/255, blue: 216/255, alpha: 1), res: UIColor(red: 233/255, green: 228/255, blue: 214/255, alpha: 1), green: UIColor(red: 169/255, green: 213/255, blue: 138/255, alpha: 1), water: UIColor(red: 124/255, green: 198/255, blue: 232/255, alpha: 1), waterEdge: UIColor(red: 95/255, green: 176/255, blue: 214/255, alpha: 1), waterway: UIColor(red: 124/255, green: 198/255, blue: 232/255, alpha: 1),
-            roadMinor: UIColor(red: 246/255, green: 243/255, blue: 236/255, alpha: 1), roadMajor: UIColor(red: 255/255, green: 255/255, blue: 255/255, alpha: 1), roadGlow: UIColor(red: 199/255, green: 191/255, blue: 174/255, alpha: 1), highway: UIColor(red: 255/255, green: 209/255, blue: 102/255, alpha: 1), rail: UIColor(red: 185/255, green: 176/255, blue: 157/255, alpha: 1),
-            building: (UIColor(red: 255/255, green: 180/255, blue: 162/255, alpha: 1), UIColor(red: 255/255, green: 209/255, blue: 102/255, alpha: 1), UIColor(red: 108/255, green: 197/255, blue: 176/255, alpha: 1)), buildingOpacity: 1.00, buildingOutline: nil,
-            accent: UIColor(red: 239/255, green: 71/255, blue: 111/255, alpha: 1), halo: UIColor(red: 239/255, green: 71/255, blue: 111/255, alpha: 1), flat: true, roadCase: "#c7bfae", traceCase: "#ffffff",
-            buildingScale: 1.0, grid: nil),
-        ReplayTheme(id: "vintage", label: "复古纸图", dark: false,
-            bg: UIColor(red: 234/255, green: 217/255, blue: 181/255, alpha: 1), res: UIColor(red: 226/255, green: 204/255, blue: 159/255, alpha: 1), green: UIColor(red: 207/255, green: 199/255, blue: 146/255, alpha: 1), water: UIColor(red: 184/255, green: 201/255, blue: 181/255, alpha: 1), waterEdge: UIColor(red: 125/255, green: 106/255, blue: 74/255, alpha: 1), waterway: UIColor(red: 169/255, green: 187/255, blue: 165/255, alpha: 1),
-            roadMinor: UIColor(red: 233/255, green: 216/255, blue: 176/255, alpha: 1), roadMajor: UIColor(red: 244/255, green: 232/255, blue: 204/255, alpha: 1), roadGlow: UIColor(red: 125/255, green: 95/255, blue: 58/255, alpha: 1), highway: UIColor(red: 232/255, green: 194/255, blue: 122/255, alpha: 1), rail: UIColor(red: 138/255, green: 111/255, blue: 74/255, alpha: 1),
-            building: (UIColor(red: 220/255, green: 196/255, blue: 154/255, alpha: 1), UIColor(red: 207/255, green: 180/255, blue: 135/255, alpha: 1), UIColor(red: 194/255, green: 163/255, blue: 115/255, alpha: 1)), buildingOpacity: 1.00, buildingOutline: "#7d5f3a",
-            accent: UIColor(red: 179/255, green: 58/255, blue: 43/255, alpha: 1), halo: UIColor(red: 179/255, green: 58/255, blue: 43/255, alpha: 1), flat: true, roadCase: "#7d5f3a", traceCase: "#4a3420",
-            buildingScale: 0.3, grid: nil),
-        ReplayTheme(id: "ink", label: "钢笔线稿", dark: false,
-            bg: UIColor(red: 251/255, green: 250/255, blue: 246/255, alpha: 1), res: UIColor(red: 243/255, green: 241/255, blue: 234/255, alpha: 1), green: UIColor(red: 231/255, green: 238/255, blue: 220/255, alpha: 1), water: UIColor(red: 227/255, green: 236/255, blue: 239/255, alpha: 1), waterEdge: UIColor(red: 34/255, green: 34/255, blue: 34/255, alpha: 1), waterway: UIColor(red: 201/255, green: 214/255, blue: 219/255, alpha: 1),
-            roadMinor: UIColor(red: 189/255, green: 186/255, blue: 176/255, alpha: 1), roadMajor: UIColor(red: 255/255, green: 255/255, blue: 255/255, alpha: 1), roadGlow: UIColor(red: 34/255, green: 34/255, blue: 34/255, alpha: 1), highway: UIColor(red: 255/255, green: 255/255, blue: 255/255, alpha: 1), rail: UIColor(red: 85/255, green: 85/255, blue: 85/255, alpha: 1),
-            building: (UIColor(red: 255/255, green: 255/255, blue: 255/255, alpha: 1), UIColor(red: 247/255, green: 247/255, blue: 244/255, alpha: 1), UIColor(red: 240/255, green: 239/255, blue: 233/255, alpha: 1)), buildingOpacity: 1.00, buildingOutline: "#222222",
-            accent: UIColor(red: 230/255, green: 59/255, blue: 46/255, alpha: 1), halo: UIColor(red: 230/255, green: 59/255, blue: 46/255, alpha: 1), flat: true, roadCase: "#222222", traceCase: "#222222",
-            buildingScale: 0.6, grid: nil),
-        ReplayTheme(id: "toon", label: "绘本卡通", dark: false,
-            bg: UIColor(red: 244/255, green: 231/255, blue: 200/255, alpha: 1), res: UIColor(red: 240/255, green: 220/255, blue: 174/255, alpha: 1), green: UIColor(red: 188/255, green: 217/255, blue: 140/255, alpha: 1), water: UIColor(red: 143/255, green: 207/255, blue: 230/255, alpha: 1), waterEdge: UIColor(red: 90/255, green: 159/255, blue: 191/255, alpha: 1), waterway: UIColor(red: 124/255, green: 192/255, blue: 220/255, alpha: 1),
-            roadMinor: UIColor(red: 255/255, green: 248/255, blue: 230/255, alpha: 1), roadMajor: UIColor(red: 255/255, green: 255/255, blue: 255/255, alpha: 1), roadGlow: UIColor(red: 201/255, green: 167/255, blue: 122/255, alpha: 1), highway: UIColor(red: 255/255, green: 211/255, blue: 107/255, alpha: 1), rail: UIColor(red: 201/255, green: 167/255, blue: 122/255, alpha: 1),
-            building: (UIColor(red: 247/255, green: 214/255, blue: 168/255, alpha: 1), UIColor(red: 242/255, green: 184/255, blue: 162/255, alpha: 1), UIColor(red: 169/255, green: 207/255, blue: 232/255, alpha: 1)), buildingOpacity: 1.00, buildingOutline: "#c49a68",
-            accent: UIColor(red: 255/255, green: 107/255, blue: 74/255, alpha: 1), halo: UIColor(red: 255/255, green: 107/255, blue: 74/255, alpha: 1), flat: true, roadCase: "#c9a77a", traceCase: "#5a3a22",
-            buildingScale: 0.5, grid: nil),
-        ReplayTheme(id: "terrain", label: "山野地形", dark: false,
-            bg: UIColor(red: 232/255, green: 226/255, blue: 207/255, alpha: 1), res: UIColor(red: 217/255, green: 206/255, blue: 178/255, alpha: 1), green: UIColor(red: 185/255, green: 207/255, blue: 152/255, alpha: 1), water: UIColor(red: 134/255, green: 185/255, blue: 208/255, alpha: 1), waterEdge: UIColor(red: 95/255, green: 151/255, blue: 179/255, alpha: 1), waterway: UIColor(red: 121/255, green: 174/255, blue: 203/255, alpha: 1),
-            roadMinor: UIColor(red: 247/255, green: 243/255, blue: 232/255, alpha: 1), roadMajor: UIColor(red: 255/255, green: 250/255, blue: 240/255, alpha: 1), roadGlow: UIColor(red: 185/255, green: 171/255, blue: 140/255, alpha: 1), highway: UIColor(red: 255/255, green: 210/255, blue: 122/255, alpha: 1), rail: UIColor(red: 168/255, green: 156/255, blue: 128/255, alpha: 1),
-            building: (UIColor(red: 236/255, green: 229/255, blue: 212/255, alpha: 1), UIColor(red: 221/255, green: 210/255, blue: 186/255, alpha: 1), UIColor(red: 203/255, green: 189/255, blue: 157/255, alpha: 1)), buildingOpacity: 0.95, buildingOutline: nil,
-            accent: UIColor(red: 255/255, green: 90/255, blue: 31/255, alpha: 1), halo: UIColor(red: 255/255, green: 90/255, blue: 31/255, alpha: 1), flat: true, roadCase: "#b9ab8c", traceCase: "#ffffff",
-            buildingScale: 1.0, grid: nil),
-        ReplayTheme(id: "terrainNight", label: "夜色山城", dark: true,
-            bg: UIColor(red: 5/255, green: 7/255, blue: 11/255, alpha: 1), res: UIColor(red: 11/255, green: 15/255, blue: 22/255, alpha: 1), green: UIColor(red: 10/255, green: 18/255, blue: 14/255, alpha: 1), water: UIColor(red: 6/255, green: 17/255, blue: 30/255, alpha: 1), waterEdge: UIColor(red: 27/255, green: 53/255, blue: 80/255, alpha: 1), waterway: UIColor(red: 18/255, green: 48/255, blue: 73/255, alpha: 1),
-            roadMinor: UIColor(red: 26/255, green: 34/255, blue: 48/255, alpha: 1), roadMajor: UIColor(red: 52/255, green: 70/255, blue: 95/255, alpha: 1), roadGlow: UIColor(red: 26/255, green: 38/255, blue: 56/255, alpha: 1), highway: UIColor(red: 106/255, green: 85/255, blue: 48/255, alpha: 1), rail: UIColor(red: 28/255, green: 36/255, blue: 50/255, alpha: 1),
-            building: (UIColor(red: 18/255, green: 26/255, blue: 38/255, alpha: 1), UIColor(red: 28/255, green: 40/255, blue: 58/255, alpha: 1), UIColor(red: 168/255, green: 122/255, blue: 53/255, alpha: 1)), buildingOpacity: 0.92, buildingOutline: nil,
-            accent: UIColor(red: 255/255, green: 179/255, blue: 71/255, alpha: 1), halo: UIColor(red: 255/255, green: 122/255, blue: 0/255, alpha: 1), flat: false, roadCase: nil, traceCase: nil,
-            buildingScale: 1.0, grid: nil),
+    static let all: [ReplayStyle] = [
+        ReplayStyle(id: "amap", label: "高德地图", dark: false,
+            accent: UIColor(red: 22/255, green: 119/255, blue: 255/255, alpha: 1),
+            halo: UIColor(red: 79/255, green: 168/255, blue: 255/255, alpha: 1),
+            ghostColor: "#1a5fb8", glow: false),
+        ReplayStyle(id: "amap-sat", label: "卫星影像", dark: true,
+            accent: UIColor(red: 0, green: 229/255, blue: 255/255, alpha: 1),
+            halo: UIColor(red: 0, green: 144/255, blue: 255/255, alpha: 1),
+            ghostColor: "#00c8e0", glow: true),
     ]
 
-    static func theme(_ id: String) -> ReplayTheme {
+    static func theme(_ id: String) -> ReplayStyle {
         all.first { $0.id == id } ?? all[0]
     }
-    static var lightThemes: [ReplayTheme] { all.filter { !$0.dark } }
-    static var darkThemes: [ReplayTheme] { all.filter { $0.dark } }
 
-    /// 用 UIColor → #rrggbb 的辅助，供 style JSON 拼接
-    private static func hex(_ c: UIColor) -> String {
+    static func hex(_ c: UIColor) -> String {
         var r: CGFloat = 0, g: CGFloat = 0, b: CGFloat = 0
         c.getRed(&r, green: &g, blue: &b, alpha: nil)
-        return String(format: "#%02x%02x%02x", Int(r*255), Int(g*255), Int(b*255))
+        return String(format: "#%02X%02X%02X", Int(r*255), Int(g*255), Int(b*255))
     }
 
-    /// 按主题生成完整 MapLibre style JSON（OpenFreeMap OMT 矢量瓦片）
-    static func styleJSON(_ t: ReplayTheme) -> String {
-        let bg = hex(t.bg), res = hex(t.res), green = hex(t.green)
-        let water = hex(t.water), we = hex(t.waterEdge), ww = hex(t.waterway)
-        let rmin = hex(t.roadMinor), rmaj = hex(t.roadMajor), rglow = hex(t.roadGlow)
-        let hw = hex(t.highway), rail = hex(t.rail)
-        let b0 = hex(t.building.0), b1 = hex(t.building.1), b2 = hex(t.building.2)
-        let tcase = t.traceCase ?? hex(t.accent)
-        // 道路描边（卡通、地形、纸感：实心描边；霓虹：柔光）
-        let roadCaseLayer: String
-        if let rc = t.roadCase {
-            roadCaseLayer = """
-            {"id":"road-major-case","type":"line","source":"omt","source-layer":"transportation",
-             "filter":["match",["get","class"],["primary","secondary","tertiary","trunk","motorway"],true,false],
-             "layout":{"line-cap":"round","line-join":"round"},
-             "paint":{"line-color":"\(rc)","line-width":["interpolate",["exponential",1.5],["zoom"],12,2,15,5,17,11]}},
-            """
-        } else if !t.flat {
-            roadCaseLayer = """
-            {"id":"road-major-glow","type":"line","source":"omt","source-layer":"transportation",
-             "filter":["match",["get","class"],["primary","secondary","tertiary","trunk","motorway"],true,false],
-             "layout":{"line-cap":"round","line-join":"round"},
-             "paint":{"line-color":"\(rglow)","line-width":["interpolate",["exponential",1.5],["zoom"],12,2,15,7,17,16],"line-blur":4,"line-opacity":0.7}},
-            """
-        } else { roadCaseLayer = "" }
-        let roadCaseOn = t.roadCase != nil
-        let majorW = roadCaseOn ? "12,1.2,15,3.4,17,8" : "12,0.7,15,2,17,5"
-        let highwayW = roadCaseOn ? "11,1.4,15,3.8,17,9" : "11,1,15,3,17,7"
-        // 地面网格需要按路线包围盒动态生成 GeoJSON，移动端省略以免引入不存在的 source
-        let gridLayer: String = ""
-        let outlineLayer: String
-        if let ol = t.buildingOutline {
-            outlineLayer = """
-            {"id":"building-outline","type":"line","source":"omt","source-layer":"building","minzoom":13,
-             "paint":{"line-color":"\(ol)","line-width":1,"line-opacity":0.55}},
-            """
-        } else { outlineLayer = "" }
-        // 轨迹：flat 走描边实线；霓虹走三层发光
+    static func styleJSON(_ t: ReplayStyle) -> String {
+        let accent = hex(t.accent), halo = hex(t.halo)
+        let roadJSON = roadTiles.map { "\"\($0)\"" }.joined(separator: ",")
+        let satJSON = satTiles.map { "\"\($0)\"" }.joined(separator: ",")
+        let overlayJSON = roadOverlayTiles.map { "\"\($0)\"" }.joined(separator: ",")
+        // 轨迹三层：卫星深底 = 宽发光模糊层 + 亮芯线；标准浅底 = 半透明光晕 + 实芯线
         let traceLayers: String
-        if t.flat {
+        if t.glow {
             traceLayers = """
-            {"id":"trace-case","type":"line","source":"route-done",
+            {"id":"done-glow","type":"line","source":"route-done",
              "layout":{"line-cap":"round","line-join":"round"},
-             "paint":{"line-color":"\(tcase)","line-width":13}},
-            {"id":"trace-core","type":"line","source":"route-done",
+             "paint":{"line-color":"\(halo)","line-width":14,"line-blur":8,"line-opacity":0.9}},
+            {"id":"done-core","type":"line","source":"route-done",
              "layout":{"line-cap":"round","line-join":"round"},
-             "paint":{"line-color":"\(hex(t.accent))","line-width":6.5}},
+             "paint":{"line-color":"\(accent)","line-width":6}},
             """
         } else {
             traceLayers = """
-            {"id":"trace-halo","type":"line","source":"route-done",
+            {"id":"done-glow","type":"line","source":"route-done",
              "layout":{"line-cap":"round","line-join":"round"},
-             "paint":{"line-color":"\(hex(t.halo))","line-width":34,"line-blur":22,"line-opacity":0.32}},
-            {"id":"trace-glow","type":"line","source":"route-done",
+             "paint":{"line-color":"\(halo)","line-width":9,"line-opacity":0.45}},
+            {"id":"done-core","type":"line","source":"route-done",
              "layout":{"line-cap":"round","line-join":"round"},
-             "paint":{"line-color":"\(hex(t.accent))","line-width":14,"line-blur":6,"line-opacity":0.45}},
-            {"id":"trace-core","type":"line","source":"route-done",
-             "layout":{"line-cap":"round","line-join":"round"},
-             "paint":{"line-color":"\(hex(t.accent))","line-width":6.5}},
+             "paint":{"line-color":"\(accent)","line-width":5.5}},
             """
         }
-        let bw = t.flat ? 0.55 : 0.32
+        // 卫星模式：影像底图上叠路网注记透明瓦片；标准模式：单层完整路网图
+        let baseSource: String
+        let baseLayers: String
+        if t.dark {
+            baseSource = """
+            "amap-base": {"type":"raster","tiles":[\(satJSON)],"tileSize":256,"maxzoom":18},
+            "amap-road": {"type":"raster","tiles":[\(overlayJSON)],"tileSize":256,"maxzoom":18},
+            """
+            baseLayers = """
+            {"id":"amap-img","type":"raster","source":"amap-base"},
+            {"id":"amap-road","type":"raster","source":"amap-road"},
+            """
+        } else {
+            baseSource = """
+            "amap-base": {"type":"raster","tiles":[\(roadJSON)],"tileSize":256,"maxzoom":18},
+            """
+            baseLayers = """
+            {"id":"amap-img","type":"raster","source":"amap-base"},
+            """
+        }
         return """
         {
           "version": 8,
           "name": "\(t.id)",
           "sources": {
-            "omt": {"type":"vector","tiles":["\(tilesetURL)"],"maxzoom":14,"attribution":"\(attribution)"},
+            \(baseSource)
             "route-full": {"type":"geojson","data":{"type":"FeatureCollection","features":[]}},
             "route-done": {"type":"geojson","data":{"type":"FeatureCollection","features":[]}},
             "car-pos": {"type":"geojson","data":{"type":"FeatureCollection","features":[]}},
             "pulse-pos": {"type":"geojson","data":{"type":"FeatureCollection","features":[]}},
             "flow": {"type":"geojson","data":{"type":"FeatureCollection","features":[]}}
           },
-          "glyphs": "\(glyphsURL)",
           "layers": [
-            {"id":"bg","type":"background","paint":{"background-color":"\(bg)"}},
-            {"id":"residential","type":"fill","source":"omt","source-layer":"landuse",
-             "filter":["match",["get","class"],["residential","commercial","retail"],true,false],
-             "paint":{"fill-color":"\(res)","fill-opacity":0.8}},
-            {"id":"green","type":"fill","source":"omt","source-layer":"landcover",
-             "filter":["match",["get","class"],["grass","wood","farmland"],true,false],
-             "paint":{"fill-color":"\(green)","fill-opacity":0.9}},
-            {"id":"park","type":"fill","source":"omt","source-layer":"park",
-             "paint":{"fill-color":"\(green)","fill-opacity":0.9}},
-            {"id":"water","type":"fill","source":"omt","source-layer":"water",
-             "paint":{"fill-color":"\(water)"}},
-            {"id":"water-edge","type":"line","source":"omt","source-layer":"water",
-             "paint":{"line-color":"\(we)","line-width":1.2,"line-opacity":0.8}},
-            {"id":"waterway","type":"line","source":"omt","source-layer":"waterway",
-             "paint":{"line-color":"\(ww)","line-width":["interpolate",["exponential",1.5],["zoom"],12,0.8,16,3]}},
-            \(gridLayer)
-            {"id":"road-minor","type":"line","source":"omt","source-layer":"transportation",
-             "filter":["match",["get","class"],["minor","service","track"],true,false],
-             "layout":{"line-cap":"round","line-join":"round"},
-             "paint":{"line-color":"\(rmin)","line-width":["interpolate",["exponential",1.5],["zoom"],13,0.4,15,1.2,17,3]}},
-            {"id":"rail","type":"line","source":"omt","source-layer":"transportation",
-             "filter":["match",["get","class"],["rail","transit"],true,false],
-             "paint":{"line-color":"\(rail)","line-width":["interpolate",["exponential",1.5],["zoom"],12,0.6,16,1.6],"line-dasharray":[3,2]}},
-            \(roadCaseLayer)
-            {"id":"road-major","type":"line","source":"omt","source-layer":"transportation",
-             "filter":["match",["get","class"],["primary","secondary","tertiary"],true,false],
-             "layout":{"line-cap":"round","line-join":"round"},
-             "paint":{"line-color":"\(rmaj)","line-width":["interpolate",["exponential",1.5],["zoom"],\(majorW)]}},
-            {"id":"road-highway","type":"line","source":"omt","source-layer":"transportation",
-             "filter":["match",["get","class"],["trunk","motorway"],true,false],
-             "layout":{"line-cap":"round","line-join":"round"},
-             "paint":{"line-color":"\(hw)","line-width":["interpolate",["exponential",1.5],["zoom"],\(highwayW)]}},
-            \(outlineLayer)
-            {"id":"buildings","type":"fill-extrusion","source":"omt","source-layer":"building","minzoom":13,
-             "paint":{
-               "fill-extrusion-color":["interpolate",["linear"],["coalesce",["get","render_height"],10],0,"\(b0)",60,"\(b1)",180,"\(b2)"],
-               "fill-extrusion-height":["*",["coalesce",["get","render_height"],10],\(t.buildingScale)],
-               "fill-extrusion-base":["*",["coalesce",["get","render_min_height"],0],\(t.buildingScale)],
-               "fill-extrusion-opacity":\(t.buildingOpacity)
-             }},
+            \(baseLayers)
             {"id":"route-ghost","type":"line","source":"route-full",
              "layout":{"line-cap":"round","line-join":"round"},
-             "paint":{"line-color":"\(tcase)","line-opacity":\(bw),"line-width":3}},
+             "paint":{"line-color":"\(t.ghostColor)","line-opacity":\(t.glow ? 0.32 : 0.5),"line-width":\(t.glow ? 3.5 : 3)}},
             \(traceLayers)
             {"id":"flow-line","type":"line","source":"flow",
              "layout":{"line-cap":"round","line-join":"round"},
-             "paint":{"line-color":"\(hex(t.accent))","line-width":5,"line-blur":2,"line-opacity":0.85}},
+             "paint":{"line-color":"\(accent)","line-width":5,"line-blur":2,"line-opacity":0.85}},
             {"id":"pulse-ring","type":"circle","source":"pulse-pos",
              "paint":{
                "circle-radius":["get","rr"],
-               "circle-color":"\(hex(t.halo))",
+               "circle-color":"\(halo)",
                "circle-opacity":["get","ro"],
                "circle-stroke-width":2,
-               "circle-stroke-color":"\(hex(t.accent))",
+               "circle-stroke-color":"\(accent)",
                "circle-stroke-opacity":["get","ro"]
              }},
             {"id":"car-halo","type":"circle","source":"car-pos",
-             "paint":{"circle-color":"\(hex(t.accent))","circle-radius":13,"circle-opacity":0.4,"circle-blur":0.6}},
+             "paint":{"circle-color":"\(accent)","circle-radius":13,"circle-opacity":0.4,"circle-blur":0.6}},
             {"id":"car-sym","type":"symbol","source":"car-pos",
              "layout":{"icon-image":"car-icon","icon-size":0.95,"icon-rotation-alignment":"map","icon-rotate":["get","heading"],"icon-allow-overlap":true}}
           ]
@@ -564,7 +448,7 @@ enum ReplayStyles {
     }
 
     /// 写到 tmp 供 MLNMapView.styleURL 加载
-    static func url(_ theme: ReplayTheme) -> URL {
+    static func url(_ theme: ReplayStyle) -> URL {
         let f = FileManager.default.temporaryDirectory
             .appendingPathComponent("replay-\(theme.id).json")
         try? styleJSON(theme).data(using: .utf8)!.write(to: f)
@@ -591,53 +475,6 @@ enum ReplayStyles {
     }
 }
 
-enum GeoConverter {
-    private static let a = 6378245.0
-    private static let ee = 0.00669342162296594323
-
-    static func gcjToWgs(_ lat: Double, _ lon: Double) -> (Double, Double) {
-        if outOfChina(lat, lon) { return (lat, lon) }
-        var wLat = lat, wLon = lon
-        for _ in 0..<3 {
-            let g = wgsToGcj(wLat, wLon)
-            wLat += lat - g.0
-            wLon += lon - g.1
-        }
-        return (wLat, wLon)
-    }
-    private static func outOfChina(_ lat: Double, _ lon: Double) -> Bool {
-        lon < 72.004 || lon > 137.8347 || lat < 0.8293 || lat > 55.8271
-    }
-    private static func wgsToGcj(_ lat: Double, _ lon: Double) -> (Double, Double) {
-        let π = Double.pi
-        var dLat = tLat(lon - 105.0, lat - 35.0)
-        var dLon = tLng(lon - 105.0, lat - 35.0)
-        let rad = lat / 180.0 * π
-        var magic = sin(rad)
-        magic = 1 - ee * magic * magic
-        let sm = sqrt(magic)
-        dLat = (dLat * 180.0) / ((a * (1 - ee)) / (magic * sm) * π)
-        dLon = (dLon * 180.0) / (a / sm * cos(rad) * π)
-        return (lat + dLat, lon + dLon)
-    }
-    private static func tLat(_ x: Double, _ y: Double) -> Double {
-        let π = Double.pi
-        var r = -100.0 + 2.0*x + 3.0*y + 0.2*y*y + 0.1*x*y + 0.2*sqrt(abs(x))
-        r += (20.0*sin(6.0*x*π) + 20.0*sin(2.0*x*π)) * 2.0/3.0
-        r += (20.0*sin(y*π) + 40.0*sin(y/3.0*π)) * 2.0/3.0
-        r += (160.0*sin(y/12.0*π) + 320.0*sin(y*π/30.0)) * 2.0/3.0
-        return r
-    }
-    private static func tLng(_ x: Double, _ y: Double) -> Double {
-        let π = Double.pi
-        var r = 300.0 + x + 2.0*y + 0.1*x*x + 0.1*x*y + 0.1*sqrt(abs(x))
-        r += (20.0*sin(6.0*x*π) + 20.0*sin(2.0*x*π)) * 2.0/3.0
-        r += (20.0*sin(x*π) + 40.0*sin(x/3.0*π)) * 2.0/3.0
-        r += (150.0*sin(x/12.0*π) + 300.0*sin(x/30.0*π)) * 2.0/3.0
-        return r
-    }
-}
-
 private let kBlue = UIColor(red: 22/255, green: 119/255, blue: 255/255, alpha: 1)
 private let kOrange = UIColor(red: 1, green: 125/255, blue: 26/255, alpha: 1)
 
@@ -652,10 +489,9 @@ final class ReplayEngine: NSObject, ObservableObject, MLNMapViewDelegate {
     @Published var animating = false
     @Published var mult = 1
     @Published var animDur = 20
-    @Published var styleName = "cyan"
+    @Published var styleName = "amap"
     @Published var followSystem = true
     private var systemIsDark = false
-    var currentTheme: ReplayTheme { ReplayStyles.theme(styleName) }
 
     private struct P {
         let coord: CLLocationCoordinate2D
@@ -665,9 +501,14 @@ final class ReplayEngine: NSObject, ObservableObject, MLNMapViewDelegate {
     private var pts: [P] = []
     private var cum: [Double] = []
     private var total: Double = 0
-    /// GPS 跳点：索引 i 表示 pts[i] 与 pts[i-1] 之间是异常瞬移（>500m），此处轨迹断开
+    /// GPS 跳点：索引 i 表示 pts[i] 与 pts[i-1] 之间是异常瞬移，此处轨迹断开
+    /// 判据用速度而非固定距离：高速导航 20s 一个采样点正常跑 500~900m，
+    /// 固定 500m 阈值会把长途高速轨迹切成几百截（707 条全库实测误伤 3997 段/64 条）。
+    /// 真瞬移 = 距离大且时间极短（速度 >216km/h，物理不可能），全库真跳点仅 10 段/5 条。
     private var brokenBefore: Set<Int> = []
-    private static let jumpThreshold = 500.0
+    private static let jumpThreshold = 500.0        // 距离下限：500m 内不算
+    private static let jumpSpeed = 60.0             // 速度上限：60m/s = 216km/h，超过视为瞬移
+    private static let jumpFallback = 5000.0        // 无时间戳兜底：5km 以上视为瞬移
 
     private weak var map: MLNMapView?
     private var fullSrc: MLNShapeSource?
@@ -702,19 +543,26 @@ final class ReplayEngine: NSObject, ObservableObject, MLNMapViewDelegate {
         map.isPitchEnabled = true
         map.isRotateEnabled = true
 
-        // GCJ02 → WGS84（OSM 底图），国外轨迹自动直通
+        // 高德栅格底图按 GCJ02 切片，轨迹原始坐标直画 → 底图与轨迹零偏移完美贴合
         pts = track.points.map {
-            let w = GeoConverter.gcjToWgs($0.lat, $0.lon)
-            return P(coord: CLLocationCoordinate2D(latitude: w.0, longitude: w.1),
-                     t: $0.time, spd: $0.speed)
+            P(coord: CLLocationCoordinate2D(latitude: $0.lat, longitude: $0.lon),
+              t: $0.time, spd: $0.speed)
         }
-        // 标记 GPS 跳点（相邻两点相距 >500m 视为瞬移），用于分段绘制与里程归零
+        // 标记 GPS 跳点：距离 >500m 且速度 >216km/h（时间戳缺失时 5km 兜底），
+        // 用于分段绘制与里程归零；高速长途正常行驶（大距离+合理时间）不断开
         brokenBefore = []
         if pts.count > 1 {
             for i in 1..<pts.count {
-                if hav(pts[i-1].coord, pts[i].coord) > Self.jumpThreshold {
-                    brokenBefore.insert(i)
+                let step = hav(pts[i-1].coord, pts[i].coord)
+                guard step > Self.jumpThreshold else { continue }
+                let isJump: Bool
+                if let t0 = pts[i-1].t, let t1 = pts[i].t {
+                    let dt = t1.timeIntervalSince(t0)
+                    isJump = dt > 0 ? (step / dt > Self.jumpSpeed) : (step > Self.jumpFallback)
+                } else {
+                    isJump = step > Self.jumpFallback
                 }
+                if isJump { brokenBefore.insert(i) }
             }
         }
         // ★ 高德式轨迹圆滑：拐角切角+贝塞尔弧线（BezierUtil 移植），重建 pts 与断点标记
@@ -728,6 +576,8 @@ final class ReplayEngine: NSObject, ObservableObject, MLNMapViewDelegate {
             }
         }
         total = pts.count > 1 ? cum[cum.count-1] : 0
+        // 时长随轨迹长度自适应：短轨迹 10s 不拖沓，中轨迹 20s，长轨迹 40s（手动档位仍可覆盖）
+        animDur = total < 3 ? 10 : (total < 8 ? 20 : 40)
 
         // 预计算每个点的平滑航向：取前后 ~120m 路段方向加权平均，路口转弯成弧不跳变
         precomputeHeadings()
@@ -1179,12 +1029,12 @@ final class ReplayEngine: NSObject, ObservableObject, MLNMapViewDelegate {
     func applySystemMode(_ dark: Bool) {
         systemIsDark = dark
         guard followSystem else { return }
-        setStyle(dark ? "cyan" : "day")
+        setStyle(dark ? "amap-sat" : "amap")
     }
     /// 开关"跟随系统"，打开时立即应用当前系统模式
     func setFollowSystem(_ on: Bool) {
         followSystem = on
-        if on { setStyle(systemIsDark ? "cyan" : "day") }
+        if on { setStyle(systemIsDark ? "amap-sat" : "amap") }
     }
     @objc private func animFrame() {
         guard animating, !pts.isEmpty else { return }
@@ -1198,9 +1048,12 @@ final class ReplayEngine: NSObject, ObservableObject, MLNMapViewDelegate {
         let pullStart = dur * 0.82                       // 开始拉高
         let pullEnd = dur
 
-        // 梯形速度曲线：匀加速 → 匀速 → 匀减速，位移解析积分无跳变
+        // 高德 MoveAnimation 默认 Linear 匀速推进（easing||"Linear"）：
+        // 丝滑感来自拐角贝塞尔弧线 + 车头朝向跟随，而非加减速；起止各 4% 用短缓动避免瞬间猛冲
         let u = min(max((t-travelStart)/(pullStart-travelStart), 0), 1)
-        let progress = gaEase(u)
+        let progress = u < 0.04 ? gaEase(u/0.04)*0.04
+                     : u > 0.96 ? 0.96 + gaEase((u-0.96)/0.04)*0.04
+                     : u
         let km = progress * total
 
         let i = idxAtDist(km)
@@ -1225,12 +1078,16 @@ final class ReplayEngine: NSObject, ObservableObject, MLNMapViewDelegate {
             let followBearing = baseBearing + wrap180(camHeading - baseBearing) * 0.75
             let cruiseBearing = baseBearing - 35 + wrap180(followBearing - (baseBearing-35)) * introK
             let bearing = cruiseBearing + wrap180(baseBearing - cruiseBearing) * pullK
-            // 巡航拉远 + 降低俯角，避免贴地放大带来的压迫感
+            // 巡航拉远 + 降低俯角，避免贴地放大带来的压迫感；
+            // zoom 统一封顶 15.0：短轨迹 fit 本身可达 17-18，fit-2.0 会贴脸放大，与长轨迹观感不一致
             let cruisePitch = 35.0
-            let cruiseZoom = fitCameraZoom - 2.0
-            let pitch = (18 + (cruisePitch-18)*introK) + (32-cruisePitch)*pullK
-            let zoom = ((fitCameraZoom-2.0) + (cruiseZoom-(fitCameraZoom-2.0))*introK) + (fitCameraZoom-cruiseZoom)*pullK
-            let cam = MLNMapCamera(lookingAtCenter: coord,
+            let cruiseZoom = min(fitCameraZoom - 2.0, 15.0)
+            let pitch = (18 + (cruisePitch-18)*introK) + (30-cruisePitch)*pullK
+            let zoom = cruiseZoom + (fitCameraZoom-cruiseZoom)*pullK
+            // look-ahead：镜头中心沿车头行进方向前移，车头落到屏幕下 1/3（高德 App 回放的标志性镜头）
+            let lookAhead = 70.0 * pow(2, 15.0 - zoom)   // zoom 每降 1 级视野翻倍，偏移同步放大
+            let ahead = coordAhead(coord, bearingDeg: camHeading, meters: lookAhead)
+            let cam = MLNMapCamera(lookingAtCenter: ahead,
                                    acrossDistance: 0,
                                    pitch: CGFloat(pitch),
                                    heading: CGFloat(bearing))
@@ -1252,13 +1109,24 @@ final class ReplayEngine: NSObject, ObservableObject, MLNMapViewDelegate {
             flowSrc?.shape = emptyFeatures()
             pushSources()
             if let map = map {
+                // acrossDistance:0 会把相机压到贴地，MapLibre 解析出极端缩放（突然缩小什么都看不见）；
+                // 改用 altitude 精确对应全景 zoom，与拉高阶段的 setZoomLevel 值完全一致，无跳变
+                let alt = MLNAltitudeForZoomLevel(fitCameraZoom, 30, fitCameraCenter.latitude, map.bounds.size)
                 map.setCamera(MLNMapCamera(lookingAtCenter: fitCameraCenter,
-                                           acrossDistance: 0,
-                                           pitch: 32,
+                                           altitude: alt,
+                                           pitch: 30,
                                            heading: CGFloat(baseBearing)), animated: true)
             }
             info = "动画完成 · 全程 \(fmt(total))"
         }
+    }
+
+    /// 沿方位角偏移坐标（look-ahead 镜头用）
+    private func coordAhead(_ c: CLLocationCoordinate2D, bearingDeg: Double, meters: Double) -> CLLocationCoordinate2D {
+        let rad = bearingDeg * .pi / 180
+        let dLat = meters * cos(rad) / 111320.0
+        let dLon = meters * sin(rad) / (111320.0 * max(cos(c.latitude * .pi / 180), 0.1))
+        return CLLocationCoordinate2D(latitude: c.latitude + dLat, longitude: c.longitude + dLon)
     }
 
     private var didFitBack = false
@@ -1283,75 +1151,10 @@ struct MapViewHost: UIViewRepresentable {
 }
 
 /// 主题选择器：浅色 / 深色两组，12 套主题
-struct ThemePicker: View {
-    @ObservedObject var engine: ReplayEngine
-    @Environment(\.dismiss) private var dismiss
-
-    private func section(_ title: String, icon: String, themes: [ReplayTheme]) -> some View {
-        VStack(alignment: .leading, spacing: 8) {
-            HStack(spacing: 6) {
-                Image(systemName: icon).foregroundColor(.secondary)
-                Text(title).font(.headline)
-            }
-            LazyVGrid(columns: [GridItem(.adaptive(minimum: 100))], spacing: 10) {
-                ForEach(themes, id: \.id) { t in
-                    Button {
-                        engine.followSystem = false
-                        engine.setStyle(t.id)
-                        dismiss()
-                    } label: {
-                        VStack(spacing: 5) {
-                            // 配色预览条：背景 + 主路 + 轨迹色
-                            HStack(spacing: 0) {
-                                Color(t.bg).frame(height: 18)
-                                Color(t.roadMajor).frame(height: 18)
-                                Color(t.accent).frame(height: 18)
-                            }
-                            .cornerRadius(4)
-                            Text(t.label)
-                                .font(.caption)
-                                .foregroundColor(engine.styleName == t.id ? .white : .primary)
-                                .padding(.vertical, 3)
-                                .frame(maxWidth: .infinity)
-                                .background(engine.styleName == t.id ? Color(t.accent) : Color(.systemGray5))
-                                .cornerRadius(5)
-                        }
-                    }
-                    .buttonStyle(.plain)
-                }
-            }
-        }
-    }
-
-    var body: some View {
-        NavigationView {
-            ScrollView {
-                VStack(alignment: .leading, spacing: 22) {
-                    Toggle("跟随系统深浅模式", isOn: Binding(
-                        get: { engine.followSystem },
-                        set: { engine.setFollowSystem($0) }
-                    ))
-                    section("浅色主题", icon: "sun.max.fill", themes: ReplayStyles.lightThemes)
-                    section("深色主题", icon: "moon.fill", themes: ReplayStyles.darkThemes)
-                }
-                .padding()
-            }
-            .navigationTitle("地图风格")
-            .navigationBarTitleDisplayMode(.inline)
-            .toolbar {
-                ToolbarItem(placement: .navigationBarTrailing) {
-                    Button("完成") { dismiss() }
-                }
-            }
-        }
-    }
-}
-
 /// 回放页：地图 + HUD
 struct ReplayPlayer: View {
     let track: GPXTrack
     @StateObject private var engine = ReplayEngine()
-    @State private var showThemes = false
     @Environment(\.colorScheme) private var colorScheme
 
     var body: some View {
@@ -1361,9 +1164,6 @@ struct ReplayPlayer: View {
         }
         .onAppear { engine.applySystemMode(colorScheme == .dark) }
         .onChange(of: colorScheme) { scheme in engine.applySystemMode(scheme == .dark) }
-        .sheet(isPresented: $showThemes) {
-            ThemePicker(engine: engine)
-        }
     }
 
     private var hud: some View {
@@ -1379,7 +1179,7 @@ struct ReplayPlayer: View {
             }
             HStack(spacing: 8) {
                 Text("动画时长").font(.caption).foregroundColor(.secondary)
-                ForEach([20, 40, 90, 180], id: \.self) { d in
+                ForEach([10, 20, 40, 90], id: \.self) { d in
                     chip("\(d)s", on: engine.animDur == d, onColor: kOrange) {
                         engine.setDur(d)
                     }
@@ -1387,14 +1187,13 @@ struct ReplayPlayer: View {
             }
             HStack(spacing: 8) {
                 Text("风格").font(.caption).foregroundColor(.secondary)
-                Button { showThemes = true } label: {
-                    HStack(spacing: 4) {
-                        Image(systemName: engine.currentTheme.dark ? "moon.fill" : "sun.max.fill")
-                        Text(engine.currentTheme.label)
+                ForEach(ReplayStyles.all, id: \.id) { t in
+                    chip(t.label, on: engine.styleName == t.id, onColor: t.accent) {
+                        engine.setStyle(t.id)
                     }
-                    .font(.caption).foregroundColor(.white)
-                    .padding(.horizontal, 10).padding(.vertical, 5)
-                    .background(Color(engine.currentTheme.accent)).cornerRadius(6)
+                }
+                chip("跟随", on: engine.followSystem, onColor: kBlue) {
+                    engine.setFollowSystem(!engine.followSystem)
                 }
             }
             Text(engine.info)
