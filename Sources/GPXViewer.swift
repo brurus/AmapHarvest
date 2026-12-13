@@ -1632,9 +1632,10 @@ struct MapViewHost: UIViewRepresentable {
     @ObservedObject var engine: ReplayEngine
     let track: GPXTrack
 
-    final class PinchBridge: NSObject {
+    @MainActor final class PinchBridge: NSObject {
         let engine: ReplayEngine
         init(engine: ReplayEngine) { self.engine = engine }
+        // UIPinchGestureRecognizer 回调固定在主线程；@MainActor 声明使 Swift 6 隔离检查通过
         @objc func onPinch(_ g: UIPinchGestureRecognizer) {
             switch g.state {
             case .began, .changed: engine.notifyPinch(active: true)
@@ -1788,13 +1789,12 @@ struct ReplayPlayer: View {
             Slider(value: Binding(
                 get: { scrubbing ? scrubPct : engine.animPct },
                 set: { scrubPct = $0 }
-            ), in: 0...1)
-            .tint(.blue)
-            .disabled(!engine.animating)
-            .onEditingChanged { editing in
+            ), in: 0...1, onEditingChanged: { editing in
                 if editing { scrubbing = true }
                 else { engine.seekAnim(scrubPct); scrubbing = false }
-            }
+            })
+            .tint(.blue)
+            .disabled(!engine.animating)
             Text(engine.animating || engine.animPct > 0
                  ? "\(Int((scrubbing ? scrubPct : engine.animPct) * 100))%" : "待机")
                 .font(.system(.caption2, design: .monospaced))
