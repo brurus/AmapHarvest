@@ -91,8 +91,8 @@ struct RecordScreen: View {
                 historyCard
             }
         }
-        // 开屏预热记录列表（写进单例缓存），第一次打开历史页列表已在位
-        .onAppear { HealthKitManager.shared.prefetchWorkouts() }
+        // 诊断期间暂停开屏预热（prefetch 会触发授权+全量轨迹拉取，是当前闪退链路）；
+        // 历史列表改为进历史页时即时加载
         // 详情页 = 系统 .sheet：滚到顶才关、未到顶只滚内容
         .sheet(item: $detailWorkout) { workout in
             WorkoutDetailView(workout: workout)
