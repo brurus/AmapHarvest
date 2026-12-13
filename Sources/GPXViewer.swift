@@ -1827,7 +1827,7 @@ struct AllTracksMap: UIViewRepresentable {
         let byCat = Dictionary(grouping: loader.groups, by: \.cat)
         for (cat, ls) in byCat {
             guard !ls.isEmpty else { continue }
-            let mp = MKMultiPolyline(polylines: ls.map { $0.polyline })
+            let mp = MKMultiPolyline(ls.map { $0.polyline })
             co.catMap[ObjectIdentifier(mp)] = cat
             overlays.append(mp)
         }
@@ -1881,9 +1881,9 @@ struct AllTracksScreen: View {
                     .buttonStyle(.glass)
                 }
                 HStack(spacing: 14) {
-                    legend(color(for: "导航"), "导航 \(loader.counts["导航"] ?? 0)")
-                    legend(color(for: "巡航"), "巡航 \(loader.counts["巡航"] ?? 0)")
-                    legend(color(for: "其他"), "其他 \(loader.counts["其他"] ?? 0)")
+                    legend(Self.color(for: "导航"), "导航 \(loader.counts["导航"] ?? 0)")
+                    legend(Self.color(for: "巡航"), "巡航 \(loader.counts["巡航"] ?? 0)")
+                    legend(Self.color(for: "其他"), "其他 \(loader.counts["其他"] ?? 0)")
                 }
                 Text(loader.diag).font(.caption2).foregroundStyle(.secondary)
                 if loader.loading { ProgressView().scaleEffect(0.8) }
