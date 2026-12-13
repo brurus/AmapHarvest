@@ -92,9 +92,8 @@ struct RecordView: View {
             tracker.activate()            // 装配定位器（幂等）
             tracker.requestPermission()
             tracker.startLiveUpdates()    // 进入页面即启动常驻定位，地图显示实时蓝点
-            guard await HealthKitManager.shared.requestAuthorization() else { return }
-            // 权限通过后加载全部历史轨迹，叠加到主页地图
-            await loadHistoryRoutes()
+            // 诊断期间暂停启动期 HealthKit 预取（授权+全量轨迹拉取是当前闪退引爆点）——
+            // 历史数据改为进「历史」页时加载；崩溃原因定位后再恢复
         }
         .onDisappear {
             // TabView 切走本页即停常驻定位；切回时 .task 重启
