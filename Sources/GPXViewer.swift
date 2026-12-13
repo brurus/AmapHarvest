@@ -211,19 +211,6 @@ struct GPXListView: View {
                         Text(diagText).font(.caption2).foregroundStyle(.tertiary)
                             .padding(.horizontal, 16)
                     }
-                    // 崩溃诊断（本页不触碰 HealthKit，只要 App 能启动就一定可见）
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text("崩溃诊断 · 阶段标记：\(CrashReporter.lastStage ?? "无")")
-                            .font(.caption2).foregroundStyle(.secondary)
-                        if let crash = CrashReporter.lastCrash {
-                            Text("上次崩溃：\(crash)")
-                                .font(.caption2)
-                                .foregroundStyle(.red)
-                                .lineLimit(6)
-                                .truncationMode(.tail)
-                        }
-                    }
-                    .padding(.horizontal, 16)
                     List {
                         ForEach(sections, id: \.cat) { sec in
                             Section("\(sec.cat) · \(sec.files.count) 条") {
