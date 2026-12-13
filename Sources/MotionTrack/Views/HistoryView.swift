@@ -104,7 +104,7 @@ struct HistoryView: View {
                                 Label("当前签名未含 HealthKit 权限，健康数据不可用", systemImage: "heart.slash")
                                     .font(.subheadline)
                                     .foregroundStyle(.secondary)
-                                Text("检测详情：\(HealthKitManager.entitlementDiag)")
+                                Text("检测详情：\(HealthKitManager.entitlementDiag) · 阶段：\(CrashReporter.lastStage ?? "-")")
                                     .font(.caption2)
                                     .foregroundStyle(.tertiary)
                             }
@@ -113,7 +113,7 @@ struct HistoryView: View {
                                 Text("暂无运动记录")
                                     .font(.subheadline)
                                     .foregroundStyle(.secondary)
-                                Text("检测：\(HealthKitManager.entitlementDiag) · 数据源可用：\(HealthKitManager.shared.isHealthDataAvailable ? "是" : "否")")
+                                Text("检测：\(HealthKitManager.entitlementDiag) · 数据源可用：\(HealthKitManager.shared.isHealthDataAvailable ? "是" : "否") · 阶段：\(CrashReporter.lastStage ?? "-")")
                                     .font(.caption2)
                                     .foregroundStyle(.tertiary)
                             }
