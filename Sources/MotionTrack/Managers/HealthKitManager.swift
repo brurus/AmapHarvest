@@ -13,12 +13,13 @@ final class HealthKitManager: ObservableObject {
 
     /// 运行时检测当前签名是否真的带 HealthKit entitlement。
     /// 免费证书 / 重签剥掉 entitlement 的包，调 HKHealthStore() 会直接 abort（启动闪退）——
-    /// 这里读 embedded.mobileprovision 里的 entitlements 文本预判，缺失则整体降级、永不创建 store。
+    /// 这里读 embedded.mobileprovision 预判。注意 profile 是 CMS 结构、内含二进制 DER
+    /// 证书数据，整体转 String 必然失败（上一版正是栽在这里恒判 false 导致全量误降级），
+    /// 必须用 Data 字节级搜索。
     nonisolated private static let entitlementOK: Bool = {
         guard let path = Bundle.main.path(forResource: "embedded", ofType: "mobileprovision"),
-              let raw = try? Data(contentsOf: URL(fileURLWithPath: path)),
-              let text = String(data: raw, encoding: .utf8) else { return false }
-        return text.contains("com.apple.developer.healthkit")
+              let raw = try? Data(contentsOf: URL(fileURLWithPath: path)) else { return false }
+        return raw.range(of: Data("com.apple.developer.healthkit".utf8)) != nil
     }()
     /// 历史页/记录页用于显示「健康数据不可用」提示
     nonisolated static var healthUnavailable: Bool { !entitlementOK }
