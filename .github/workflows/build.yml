@@ -46,10 +46,13 @@ jobs:
           security set-key-partition-list -S apple-tool:,apple-signing -s -k tmp123 build.keychain
           PROFILE_UUID=$(grep -aA1 "UUID" signing.mobileprovision | grep -oE "[A-F0-9-]{36}" | head -1)
           BUNDLE_ID=$(grep -aA1 "application-identifier" signing.mobileprovision | tail -1 | grep -oE "[A-Z0-9]+\.[A-Za-z0-9.]+" | head -1)
+          # 从描述文件提取 entitlements（否则重签后 HealthKit 等权限被剥掉，运行即崩）
+          security cms -D -i signing.mobileprovision > profile.plist
+          /usr/libexec/PlistBuddy -c "Print :Entitlements" profile.plist > entitlements.plist 2>/dev/null || echo '{}' > entitlements.plist
           APP=$(find build -type d -name "*.app" | head -1)
           cp signing.mobileprovision "$APP/embedded.mobileprovision"
           /usr/libexec/PlistBuddy -c "Set :CFBundleIdentifier $BUNDLE_ID" "$APP/Info.plist" || true
-          codesign --force --sign "$(security find-identity -v -p codesigning build.keychain | awk -F'"' '{print $2}' | head -1)" "$APP"
+          codesign --force --sign "$(security find-identity -v -p codesigning build.keychain | awk -F'"' '{print $2}' | head -1)" --entitlements entitlements.plist "$APP"
 
       - name: 打包 ipa
         run: |
