@@ -11,7 +11,23 @@
 final class HealthKitManager: ObservableObject {
     static let shared = HealthKitManager()
 
-    private let store = HKHealthStore()
+    /// 运行时检测当前签名是否真的带 HealthKit entitlement。
+    /// 免费证书 / 重签剥掉 entitlement 的包，调 HKHealthStore() 会直接 abort（启动闪退）——
+    /// 这里读 embedded.mobileprovision 里的 entitlements 文本预判，缺失则整体降级、永不创建 store。
+    nonisolated private static let entitlementOK: Bool = {
+        guard let path = Bundle.main.path(forResource: "embedded", ofType: "mobileprovision"),
+              let raw = try? Data(contentsOf: URL(fileURLWithPath: path)),
+              let text = String(data: raw, encoding: .utf8) else { return false }
+        return text.contains("com.apple.developer.healthkit")
+    }()
+    /// 历史页/记录页用于显示「健康数据不可用」提示
+    nonisolated static var healthUnavailable: Bool { !entitlementOK }
+
+    private let store: HKHealthStore?
+
+    init() {
+        store = Self.entitlementOK ? HKHealthStore() : nil
+    }
 
     var isHealthDataAvailable: Bool {
         HKHealthStore.isHealthDataAvailable()
@@ -34,7 +50,8 @@ final class HealthKitManager: ObservableObject {
     // MARK: - 权限
 
     func requestAuthorization() async -> Bool {
-        guard isHealthDataAvailable else { return false }
+        guard Self.entitlementOK, isHealthDataAvailable else { return false }
+        guard let store else { return false }
         guard let heartRate = HKObjectType.quantityType(forIdentifier: .heartRate) else { return false }
 
         // 详情页需要：步数 + 活动能量消耗读权限（心率图/卡路里/步数指标）
@@ -66,6 +83,7 @@ final class HealthKitManager: ObservableObject {
     // MARK: - 读取运动记录列表（含全部 GPS 轨迹）
 
     func fetchWorkouts(limit: Int = 50) async -> [WorkoutSummary] {
+        guard let store else { cachedWorkouts = []; return [] }
         let sort = NSSortDescriptor(key: HKSampleSortIdentifierStartDate, ascending: false)
         let workouts: [HKWorkout] = await withCheckedContinuation { cont in
             let query = HKSampleQuery(sampleType: HKObjectType.workoutType(),
@@ -163,7 +181,7 @@ final class HealthKitManager: ObservableObject {
 
     /// 累计量查询（步数 / 千卡）——async let 并行三查的通用件
     private func sumQuantity(type: HKQuantityType?, predicate: NSPredicate, unit: HKUnit) async -> Double {
-        guard let type else { return 0 }
+        guard let type, let store else { return 0 }
         return await withCheckedContinuation { cont in
             let q = HKStatisticsQuery(quantityType: type,
                                      quantitySamplePredicate: predicate,
@@ -176,7 +194,7 @@ final class HealthKitManager: ObservableObject {
 
     /// 心率时序查询 + 降采样
     private func heartRateSamples(predicate: NSPredicate) async -> [(Date, Double)] {
-        guard let hrType = HKObjectType.quantityType(forIdentifier: .heartRate) else { return [] }
+        guard let store, let hrType = HKObjectType.quantityType(forIdentifier: .heartRate) else { return [] }
         return await withCheckedContinuation { cont in
             let q = HKSampleQuery(sampleType: hrType, predicate: predicate,
                                   limit: HKObjectQueryNoLimit,
