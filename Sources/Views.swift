@@ -4,7 +4,7 @@ struct ContentView: View {
     @State private var showSettings = false
 
     var body: some View {
-        NavigationView {
+        NavigationStack {
             GPXListView()
         }
     }
@@ -18,7 +18,7 @@ struct SettingsView: View {
     @Environment(\.dismiss) private var dismiss
 
     var body: some View {
-        NavigationView {
+        NavigationStack {
             Form {
                 Section("回放地图") {
                     Label("Apple MapKit 原生引擎，无需任何 Key", systemImage: "checkmark.seal")
