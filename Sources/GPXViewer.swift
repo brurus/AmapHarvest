@@ -36,10 +36,22 @@ final class GPXLibrary: ObservableObject {
             return (a.url.contentModDate ?? .distantPast) > (b.url.contentModDate ?? .distantPast)
         }.map { $0.url }
         files = ordered
-        // 分类一次性预加载：文件名前缀优先，缺前缀时读文件头 <name>
+        // 分类预加载全部走文件名前缀（零 IO，快）；文件名无前缀的极少见，交由后台补扫
         var cats: [URL: String] = [:]
-        for u in ordered { if let c = u.categoryTag { cats[u] = c } }
+        for u in ordered { if let c = URL.categoryPrefix(in: u.deletingPathExtension().lastPathComponent) { cats[u] = c } }
         categories = cats
+        // 对文件名无前缀的文件后台补扫内部 <name>，避免主线程逐文件读盘卡顿
+        let need = ordered.filter { cats[$0] == nil }
+        if !need.isEmpty {
+            Task { @MainActor [weak self] in
+                let extra: [URL: String] = await Task.detached(priority: .utility) {
+                    var e: [URL: String] = [:]
+                    for u in need { if let c = URL.categoryPrefixFromFile(u) { e[u] = c } }
+                    return e
+                }.value
+                if !extra.isEmpty { self?.categories.merge(extra) { _, new in new } }
+            }
+        }
     }
 }
 
@@ -60,12 +72,14 @@ private extension URL {
     var categoryTag: String? {
         let name = deletingPathExtension().lastPathComponent
         if let c = URL.categoryPrefix(in: name) { return c }
-        // 旧包文件名无前缀：读文件头 8KB 抓 <nav><name>[类别]…，兼容 internal name 分类
-        guard let fh = try? FileHandle(forReadingFrom: self),
-              let head = try? fh.read(upToCount: 8192),
+        return URL.categoryPrefixFromFile(self)
+    }
+    /// 读文件头抓 <name>[类别] 前缀（nonisolated，供后台补扫调用）
+    static func categoryPrefixFromFile(_ url: URL) -> String? {
+        guard let fh = try? FileHandle(forReadingFrom: url),
+              let head = try? fh.read(upToCount: 16384),
               let text = String(data: head, encoding: .utf8) else { return nil }
         try? fh.close()
-        // 优先取 <name> 标签内容，其次全文首个方括号前缀
         if let ns = text.range(of: "<name>"), let ne = text.range(of: "</name>"), ns.lowerBound < ne.lowerBound {
             let inner = String(text[ns.upperBound..<ne.lowerBound])
             if let c = URL.categoryPrefix(in: inner) { return c }
@@ -74,7 +88,7 @@ private extension URL {
     }
     /// 从一个字符串里取首个 [xxx] 前缀内容
     static func categoryPrefix(in text: String) -> String? {
-        guard text.hasPrefix("[") || text.contains("["),
+        guard text.contains("["),
               let l = text.firstIndex(of: "["), let r = text.firstIndex(of: "]"), l < r else { return nil }
         let c = String(text[text.index(after: l)..<r]).trimmingCharacters(in: .whitespaces)
         return c.isEmpty ? nil : c
@@ -152,13 +166,23 @@ struct GPXListView: View {
                         .foregroundStyle(.secondary).multilineTextAlignment(.center)
                 }
             } else {
-                List(lib.files, id: \.self) { f in
+                VStack(spacing: 0) {
+                    // 分类统计条：让导航/巡航区分一眼可见
+                    HStack(spacing: 14) {
+                        statChip("导航", .blue)
+                        statChip("巡航", .orange)
+                        statChip("其他", Color(.systemGray))
+                        Spacer()
+                        Text("共 \(lib.files.count) 条").font(.caption2).foregroundStyle(.secondary)
+                    }
+                    .padding(.horizontal, 16).padding(.vertical, 8)
+                    List(lib.files, id: \.self) { f in
                     Button { viewing = f } label: {
                         HStack(alignment: .top, spacing: 8) {
                             Image(systemName: "point.topleft.down.curvedto.point.bottomright.up")
                                 .foregroundStyle(.blue).padding(.top, 2)
                             VStack(alignment: .leading, spacing: 4) {
-                                if let cat = lib.categories[f] {
+                                if let cat = lib.categories[f] ?? f.categoryTag {
                                     Text(cat)
                                         .font(.system(.caption2, design: .rounded)).bold()
                                         .foregroundStyle(.white)
@@ -194,6 +218,7 @@ struct GPXListView: View {
                         }
                         .padding(.vertical, 2)
                     }
+                    }
                 }
             }
         }
@@ -221,6 +246,14 @@ struct GPXListView: View {
 
     private func categoryColor(_ cat: String) -> Color {
         cat == "导航" ? .blue : cat == "巡航" ? .orange : Color(.systemGray)
+    }
+
+    private func statChip(_ cat: String, _ color: Color) -> some View {
+        let n = lib.categories.values.filter { $0 == cat }.count
+        return HStack(spacing: 4) {
+            Circle().fill(color).frame(width: 7, height: 7)
+            Text("\(cat) \(n)").font(.caption2).foregroundStyle(.secondary)
+        }
     }
 
     private func fmtSize(_ u: URL) -> String {
@@ -1550,21 +1583,46 @@ final class AllTracksLoader: ObservableObject {
     /// 用 Sendable 纯值在后台扫点，主线程再构造 MKPolyline（MK 类型非 Sendable）
     private struct RawLine: Sendable { let cat: String; let pts: [(Double, Double)] }
 
-    func load(urls: [URL], categories: [URL: String]) async {
-        loading = true; diag = ""
+    /// 已加载标记：避免切 tab 时 .task 与 onReceive 反复触发全量重扫
+    private var didLoad = false
+    private var loadedFileCount = 0
+
+    func load(urls: [URL], categories: [URL: String], force: Bool = false) async {
+        // 同一批文件已扫过且非强制刷新 → 直接跳过，消除切换卡顿/重复加载
+        if !force && didLoad && urls.count == loadedFileCount { return }
+        loading = true; diag = "准备扫描 \(urls.count) 个文件…"
         let snapshot = urls
         let cats = categories
         let raw: [RawLine] = await Task.detached(priority: .userInitiated) {
-            var out: [RawLine] = []
-            for u in snapshot {
-                guard let text = try? String(contentsOf: u, encoding: .utf8) else { continue }
-                let cat = cats[u] ?? URL.categoryPrefix(in: text) ?? "其他"
-                // 每个 <trk> 一段；无 trk 结构则全文一段
+            // 分批并发（每批 24 个）：避免一次开 707 个 task 造成调度/内存压力
+            func scanOne(_ u: URL) -> [RawLine] {
+                guard let text = try? String(contentsOf: u, encoding: .utf8) else { return [] }
+                let cat = cats[u]
+                    ?? URL.categoryPrefixFromFile(u)
+                    ?? URL.categoryPrefix(in: text)
+                    ?? "其他"
                 let blocks = AllTracksLoader.trkBlocks(text)
+                var seg: [RawLine] = []
                 for b in blocks {
                     let pts = GPXImporter.scanPoints(b).map { ($0.lat, $0.lon) }
-                    if pts.count >= 2 { out.append(RawLine(cat: cat, pts: pts)) }
+                    if pts.count >= 2 { seg.append(RawLine(cat: cat, pts: pts)) }
                 }
+                return seg
+            }
+            var out: [RawLine] = []
+            let batch = 24
+            var i = 0
+            while i < snapshot.count {
+                let end = min(i + batch, snapshot.count)
+                let slice = Array(snapshot[i..<end])
+                let parts = await withTaskGroup(of: [RawLine].self) { group -> [[RawLine]] in
+                    for u in slice { group.addTask { scanOne(u) } }
+                    var acc: [[RawLine]] = []
+                    for await r in group { acc.append(r) }
+                    return acc
+                }
+                for p in parts { out.append(contentsOf: p) }
+                i = end
             }
             return out
         }.value
@@ -1584,8 +1642,14 @@ final class AllTracksLoader: ObservableObject {
         groups = built
         counts = cnt
         pointCount = total
+        didLoad = true
+        loadedFileCount = urls.count
         loading = false
-        diag = "\(built.count) 段轨迹 · \(total) 点"
+        if built.isEmpty {
+            diag = "扫描 \(urls.count) 文件后无轨迹点，请确认已导入 GPX"
+        } else {
+            diag = "\(urls.count) 文件 · \(built.count) 段 · \(total) 点"
+        }
     }
 
     /// 拆 <trk> 块；无 <trk> 则整篇当一块
@@ -1642,7 +1706,8 @@ struct AllTracksMap: UIViewRepresentable {
             if !desired.isEmpty {
                 var rect = desired[0].polyline.boundingMapRect
                 for g in desired.dropFirst() { rect = rect.union(g.polyline.boundingMapRect) }
-                m.setVisibleMapRect(rect, edgePadding: UIEdgeInsets(top: 70, left: 40, bottom: 120, right: 40), animated: true)
+                // 首次定位不做动画：animated=true 在大范围全国视野下会逐帧重绘，切 tab 时明显卡顿
+                m.setVisibleMapRect(rect, edgePadding: UIEdgeInsets(top: 70, left: 40, bottom: 120, right: 40), animated: false)
             }
         }
     }
@@ -1674,7 +1739,7 @@ struct AllTracksScreen: View {
                 HStack(spacing: 12) {
                     Label("全景轨迹", systemImage: "map").font(.headline)
                     Spacer()
-                    Button { Task { await reload() } } label: {
+                    Button { Task { await reload(force: true) } } label: {
                         Image(systemName: "arrow.clockwise")
                     }
                     .buttonStyle(.glass)
@@ -1696,13 +1761,13 @@ struct AllTracksScreen: View {
         .navigationBarTitleDisplayMode(.inline)
         .task { await reload() }
         .onReceive(NotificationCenter.default.publisher(for: GPXImportBus.didImport)) { _ in
-            Task { await reload() }
+            Task { await reload(force: true) }
         }
     }
 
-    @MainActor private func reload() async {
+    @MainActor private func reload(force: Bool = false) async {
         lib.refresh()
-        await loader.load(urls: lib.files, categories: lib.categories)
+        await loader.load(urls: lib.files, categories: lib.categories, force: force)
     }
 
     private func legend(_ c: Color, _ t: String) -> some View {
