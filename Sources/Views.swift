@@ -3,6 +3,9 @@ import SwiftUI
 struct ContentView: View {
     var body: some View {
         TabView {
+            Tab("记录", systemImage: "figure.run") {
+                RecordScreen()
+            }
             Tab("全景地图", systemImage: "map") {
                 NavigationStack { AllTracksScreen() }
             }
