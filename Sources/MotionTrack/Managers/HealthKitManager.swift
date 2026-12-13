@@ -11,16 +11,11 @@
 final class HealthKitManager: ObservableObject {
     static let shared = HealthKitManager()
 
-    /// 运行时检测当前签名是否真的带 HealthKit entitlement。
-    /// 免费证书 / 重签剥掉 entitlement 的包，调 HKHealthStore() 会直接 abort（启动闪退）——
-    /// 这里读 embedded.mobileprovision 预判。注意 profile 是 CMS 结构、内含二进制 DER
-    /// 证书数据，整体转 String 必然失败（上一版正是栽在这里恒判 false 导致全量误降级），
-    /// 必须用 Data 字节级搜索。
-    nonisolated private static let entitlementOK: Bool = {
-        guard let path = Bundle.main.path(forResource: "embedded", ofType: "mobileprovision"),
-              let raw = try? Data(contentsOf: URL(fileURLWithPath: path)) else { return false }
-        return raw.range(of: Data("com.apple.developer.healthkit".utf8)) != nil
-    }()
+    /// HealthKit entitlement 权威探测：直接尝试创建 HKHealthStore，
+    /// 无 entitlement 时系统抛 NSException，由 ObjC 桥（HealthKitProbe.m 的 @try）捕获返回 false。
+    /// 不再读 embedded.mobileprovision 文本判断——「描述文件含键」不等于「二进制签名含键」，
+    /// 两者不一致时文本检测误判 YES，随后 HKHealthStore() 依旧崩（正是上一版闪退根因）。
+    nonisolated private static let entitlementOK: Bool = ZDHealthKitEntitlementAvailable()
     /// 历史页/记录页用于显示「健康数据不可用」提示
     nonisolated static var healthUnavailable: Bool { !entitlementOK }
 
