@@ -58,7 +58,7 @@ private extension URL {
     }
     /// 从文件名解析轨迹记录时间（兼容 707 拆分版与 DETAILED 版），解析不到返回 distantPast
     var trackDate: Date {
-        let name = deletingPathExtension().lastPathComponent.strippedName
+        let name = strippedName
         let df = DateFormatter()
         df.locale = Locale(identifier: "en_US_POSIX")
         // 707 拆分版：2021-11-17 05_54 起点 → 终点
@@ -76,7 +76,7 @@ private extension URL {
     }
     /// 拆出起点/终点地名，兼容 707 版「yyyy-MM-dd HH_mm 起点 → 终点」与 DETAILED 版「DETAILED_日期_起点_to_终点」
     var routeEndpoints: (from: String, to: String) {
-        let name = deletingPathExtension().lastPathComponent.strippedName
+        let name = strippedName
         // 707 版：前 16 字符是日期时间，第 17 位是空格，其后到箭头为起点
         if name.count > 17 {
             let head = String(name.prefix(16))
@@ -412,7 +412,7 @@ enum POICatalog {
         POIItem(id: "school",     label: "学校", category: .school),
         POIItem(id: "park",       label: "公园", category: .park),
         POIItem(id: "museum",     label: "博物馆", category: .museum),
-        POIItem(id: "cinema",     label: "影院", category: .cinema),
+        POIItem(id: "cinema",     label: "影院", category: .movieTheater),
         POIItem(id: "store",      label: "商店", category: .store),
         POIItem(id: "postOffice", label: "邮局", category: .postOffice),
         POIItem(id: "restroom",   label: "公厕", category: .restroom),
@@ -631,7 +631,7 @@ final class ReplayEngine: NSObject, ObservableObject, MKMapViewDelegate {
     private var animElapsed: CFTimeInterval = 0    // 动画已播放时长（按倍速累加，暂停不增长）
     private var lastFrameTime: CFTimeInterval = 0  // 上一帧真实时刻，逐帧增量推进
     private var camTargetHeading: Double = 0       // 相机朝向平滑状态（转弯不瞬转）
-    private var camCenter: MKMapPoint = .zero      // 相机中心平滑跟随状态（倍速快时限速，底图跟得上）
+    private var camCenter: MKMapPoint = MKMapPoint()   // 相机中心平滑跟随状态（倍速快时限速，底图跟得上）
     private var camCenterInit = false              // 相机中心是否已初始化（首帧/重启直接对齐车头）
     private var lastCamStamp: CFTimeInterval = 0   // 相机上次写入时刻（限频 20Hz）
     private lazy var timeFmt: DateFormatter = {
@@ -1272,7 +1272,7 @@ final class ReplayEngine: NSObject, ObservableObject, MKMapViewDelegate {
                 }
                 camCenter = MKMapPoint(x: nx, y: ny)
             }
-            let cam = MKMapCamera(lookingAtCenter: CLLocationCoordinate2D(camCenter), fromDistance: dist,
+            let cam = MKMapCamera(lookingAtCenter: MKCoordinateForMapPoint(camCenter), fromDistance: dist,
                                   pitch: CGFloat(pitch), heading: CGFloat(bearing))
             // ⑤ 相机限频 30Hz → 20Hz：60fps 逐帧 setCamera 在高速+转弯叠加重投影是掉帧主因；
             //   20Hz 肉眼几乎无差别，CPU 再降三分之一（轨迹层仍 60fps 平滑推进）
