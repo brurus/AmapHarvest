@@ -1,5 +1,5 @@
 import Foundation
-import CoreLocation
+@preconcurrency import CoreLocation
 
 /// iPhone 端主页实时定位：进入页面即常驻定位，地图显示实时蓝点。
 /// 不再包含「开始记录」模式——主页已无记录按钮，
