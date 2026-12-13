@@ -100,13 +100,23 @@ struct HistoryView: View {
                     VStack {
                         Spacer(minLength: 0)
                         if HealthKitManager.healthUnavailable {
-                            Label("当前签名未含 HealthKit 权限，健康数据不可用", systemImage: "heart.slash")
-                                .font(.subheadline)
-                                .foregroundStyle(.secondary)
+                            VStack(spacing: 4) {
+                                Label("当前签名未含 HealthKit 权限，健康数据不可用", systemImage: "heart.slash")
+                                    .font(.subheadline)
+                                    .foregroundStyle(.secondary)
+                                Text("检测详情：\(HealthKitManager.entitlementDiag)")
+                                    .font(.caption2)
+                                    .foregroundStyle(.tertiary)
+                            }
                         } else {
-                            Text("暂无运动记录")
-                                .font(.subheadline)
-                                .foregroundStyle(.secondary)
+                            VStack(spacing: 4) {
+                                Text("暂无运动记录")
+                                    .font(.subheadline)
+                                    .foregroundStyle(.secondary)
+                                Text("检测：\(HealthKitManager.entitlementDiag) · 数据源可用：\(HealthKitManager.shared.isHealthDataAvailable ? "是" : "否")")
+                                    .font(.caption2)
+                                    .foregroundStyle(.tertiary)
+                            }
                         }
                         Spacer(minLength: 0)
                     }
