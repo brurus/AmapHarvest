@@ -2,7 +2,6 @@ import SwiftUI
 import Foundation
 import CoreLocation
 import HealthKit
-import UIKit
 
 // MARK: - Liquid Glass 扩展（iOS 26+ API，双层守卫）
 //
@@ -59,26 +58,35 @@ extension View {
 
 struct RecordView: View {
     @StateObject private var tracker = LocationTracker()
-    /// 主页地图叠加的历史轨迹（低饱和柔和色板，WGS-84，外层=每次运动）
+    /// 主页地图叠加的历史轨迹（橙色，WGS-84，外层=每次运动）
     @State private var historyRoutes: [[CLLocationCoordinate2D]] = []
     /// 历史轨迹只加载一次（保存成功后强制刷新）
     @State private var historyLoaded = false
     /// HealthKit 查询进行中（防重入；与 historyLoaded 分开：historyLoaded
     /// 表示「数据已到位」而非「已发起」）
     @State private var historyLoading = false
-    /// 定位按钮触发信号（来自 RecordScreen，点击 +1 → 地图回当前位置）
+    /// v31c90：简化版定位按钮触发信号（来自 ContentView，点击 +1 → 地图回当前位置）
     @Binding var recenterNonce: Int
 
     var body: some View {
-        // 本页不包 NavigationStack：地图由 max(geo, 屏幕物理尺寸) 兜底铺满整屏，
-        // ignoresSafeArea 只清零安全区内缩不改变提议尺寸——
-        // GeometryReader 的 geo.size.height 仍是「屏高 - 底部安全区」，地图底边
-        // 永远差一截，悬浮栏下方露白。改用 max(geo, 屏幕物理尺寸) 兜底：
-        // 无论安全区怎么传播，地图 frame 都不小于整屏，确定性地铺满到真底边；
-        // 悬浮栏浮于地图之上，栏本身位置不动。
+        // v31：本页不再包 NavigationView。v29 后 RecordView 无导航栏、无任何 push
+        // 子页面，而 NavigationView（UINavigationController）会把内容排版锚死在
+        // 安全区内、拦截外层 ignoresSafeArea——地图底边停在安全区上沿，悬浮栏
+        // 下方露出窗口底色白带（真机三次实测的根因）。拆掉后地图由 ContentView 的
+        // Group ignoresSafeArea 直接铺满到屏幕真底边。
         GeometryReader { geo in
+            // v29：主页只保留地图，向下铺满到 Tab 栏。
+            // 移除类型选择 / 指标卡 / 状态提示 / 记录按钮等全部展示信息与选项，
+            // 让地图占据整屏（记录由 watchOS 端或后续流程触发，iPhone 端专注展示）。
+            //
+            // v31 修正 5（Boss 真机五次反馈白带后的确定性方案）：
+            // ignoresSafeArea 只清零安全区内缩、不改变父容器给地图的提议尺寸，
+            // GeometryReader 的 geo.size.height 仍是「屏高 - 底部安全区」，地图底边
+            // 永远差一截，悬浮栏下方露白。改用 max(geo, 屏幕物理尺寸) 兜底：
+            // 无论安全区怎么传播，地图 frame 都不小于整屏，确定性地铺满到真底边；
+            // 悬浮栏浮于地图之上，栏本身位置不动。
             let screen = UIScreen.main.bounds
-            // 主页无记录功能（无记录按钮），地图只显示蓝点 + 历史轨迹叠加
+            // 主页无记录功能（v29 起无记录按钮），不传任何当前轨迹，地图只显示蓝点 + 历史橙线
             RouteMapView(coordinates: [],
                          userLocation: tracker.currentLocation,
                          historyRoutes: historyRoutes,
@@ -88,32 +96,36 @@ struct RecordView: View {
                        height: max(geo.size.height, screen.height))
                 .ignoresSafeArea(edges: [.top, .bottom])
         }
-        .task {
-            tracker.activate()            // 装配定位器（幂等）
+        .onAppear {
             tracker.requestPermission()
-            tracker.startLiveUpdates()    // 进入页面即启动常驻定位，地图显示实时蓝点
-            // 诊断期间暂停启动期 HealthKit 预取（授权+全量轨迹拉取是当前闪退引爆点）——
-            // 历史数据改为进「历史」页时加载；崩溃原因定位后再恢复
+            tracker.startLiveUpdates()   // 进入页面即启动常驻定位，地图显示实时蓝点
+            HealthKitManager.shared.requestAuthorization { _ in
+                // 权限回调后加载全部历史轨迹，叠加到主页地图（橙色）
+                loadHistoryRoutes()
+            }
         }
         .onDisappear {
-            // TabView 切走本页即停常驻定位；切回时 .task 重启
-            tracker.stopLiveUpdates()
+            // v31 修正 10 起 RecordView 常驻（ContentView 用 opacity 切页，不再
+            // switch 销毁），切到历史 tab 不会触发本回调；仅当整个 ContentView
+            // 被移除（如退出到根视图被销毁）时才停常驻定位。
+            tracker.stopLiveUpdates()    // 离开页面停止常驻定位
         }
     }
 
-    /// 加载全部历史轨迹叠加到主页地图
+    /// 加载全部历史轨迹叠加到主页地图（橙色）
     /// - Parameter force: true = 忽略已加载标记强制重读（保存成功后刷新用）
-    private func loadHistoryRoutes(force: Bool = false) async {
+    private func loadHistoryRoutes(force: Bool = false) {
         guard force || (!historyLoaded && !historyLoading) else { return }
         historyLoading = true
-        let list = await HealthKitManager.shared.fetchWorkouts(limit: HKObjectQueryNoLimit)
-        historyRoutes = list.compactMap { workout in
-            workout.route.isEmpty ? nil : workout.route.map(\.coordinate)
+        HealthKitManager.shared.fetchWorkouts(limit: HKObjectQueryNoLimit) { list in
+            historyRoutes = list.compactMap { workout in
+                workout.route.isEmpty ? nil : workout.route.map(\.coordinate)
+            }
+            // 数据真正到位后才置位（v23）：提前置位会让主页地图在查询进行中误判
+            // 「无历史」而先跟随蓝点，历史到达后再 fit，造成两段跳变卡顿
+            historyLoaded = true
+            historyLoading = false
         }
-        // 数据真正到位后才置位：提前置位会让主页地图在查询进行中误判
-        // 「无历史」而先跟随蓝点，历史到达后再 fit，造成两段跳变卡顿
-        historyLoaded = true
-        historyLoading = false
     }
 }
 
