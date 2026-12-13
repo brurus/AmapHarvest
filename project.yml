@@ -2,7 +2,7 @@ name: AmapHarvest
 options:
   bundleIdPrefix: com.zhudong
   deploymentTarget:
-    iOS: "15.0"
+    iOS: "27.0"
 targets:
   AmapHarvest:
     type: application
@@ -10,8 +10,8 @@ targets:
     sources: [Sources]
     settings:
       base:
-        SWIFT_VERSION: 5.0
-        IPHONEOS_DEPLOYMENT_TARGET: 15.0
+        SWIFT_VERSION: 6.0
+        IPHONEOS_DEPLOYMENT_TARGET: 27.0
     info:
       path: Info.plist
       properties:
