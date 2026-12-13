@@ -38,7 +38,7 @@ final class GPXLibrary: ObservableObject {
         files = ordered
         // 分类预加载全部走文件名前缀（零 IO，快）；文件名无前缀的极少见，交由后台补扫
         var cats: [URL: String] = [:]
-        for u in ordered { if let c = URL.categoryPrefix(in: u.deletingPathExtension().lastPathComponent) { cats[u] = c } }
+        for u in ordered { if let c = URL.categoryPrefix(in: u.deletingPathExtension().lastPathComponent) { cats[u] = URL.normalizeCat(c) } }
         categories = cats
         // 对文件名无前缀的文件后台补扫内部 <name>，避免主线程逐文件读盘卡顿
         let need = ordered.filter { cats[$0] == nil }
@@ -46,7 +46,7 @@ final class GPXLibrary: ObservableObject {
             Task { @MainActor [weak self] in
                 let extra: [URL: String] = await Task.detached(priority: .utility) {
                     var e: [URL: String] = [:]
-                    for u in need { if let c = URL.categoryPrefixFromFile(u) { e[u] = c } }
+                    for u in need { if let c = URL.categoryPrefixFromFile(u) { e[u] = URL.normalizeCat(c) } }
                     return e
                 }.value
                 if !extra.isEmpty { self?.categories.merge(extra) { _, new in new } }
@@ -71,8 +71,14 @@ private extension URL {
     /// 类别前缀（导航/巡航/其他）：文件名前缀优先，无前缀时读 GPX 内部 <name> 兜底
     var categoryTag: String? {
         let name = deletingPathExtension().lastPathComponent
-        if let c = URL.categoryPrefix(in: name) { return c }
-        return URL.categoryPrefixFromFile(self)
+        if let c = URL.categoryPrefix(in: name) { return URL.normalizeCat(c) }
+        return URL.categoryPrefixFromFile(self).map(URL.normalizeCat)
+    }
+    /// 标签归一化：只要含「导航/巡航」字样就归对应类，其余一律归「其他」
+    static func normalizeCat(_ raw: String) -> String {
+        if raw.contains("导航") { return "导航" }
+        if raw.contains("巡航") { return "巡航" }
+        return "其他"
     }
     /// 读文件头抓 <name>[类别] 前缀（nonisolated，供后台补扫调用）
     static func categoryPrefixFromFile(_ url: URL) -> String? {
@@ -155,6 +161,8 @@ struct GPXListView: View {
     @State private var viewing: URL?
     @State private var showImporter = false
     @State private var showSettings = false
+    /// 按分类分好组、组内按时间倒序的列表数据
+    @State private var sections: [(cat: String, files: [URL])] = []
 
     var body: some View {
         Group {
@@ -176,49 +184,16 @@ struct GPXListView: View {
                         Text("共 \(lib.files.count) 条").font(.caption2).foregroundStyle(.secondary)
                     }
                     .padding(.horizontal, 16).padding(.vertical, 8)
-                    List(lib.files, id: \.self) { f in
-                    Button { viewing = f } label: {
-                        HStack(alignment: .top, spacing: 8) {
-                            Image(systemName: "point.topleft.down.curvedto.point.bottomright.up")
-                                .foregroundStyle(.blue).padding(.top, 2)
-                            VStack(alignment: .leading, spacing: 4) {
-                                if let cat = lib.categories[f] ?? f.categoryTag {
-                                    Text(cat)
-                                        .font(.system(.caption2, design: .rounded)).bold()
-                                        .foregroundStyle(.white)
-                                        .padding(.horizontal, 6).padding(.vertical, 1.5)
-                                        .background(categoryColor(cat))
-                                        .clipShape(Capsule())
+                    List {
+                        ForEach(sections, id: \.cat) { sec in
+                            Section("\(sec.cat) · \(sec.files.count) 条") {
+                                ForEach(sec.files, id: \.self) { f in
+                                    trackRow(f)
                                 }
-                                let ep = f.routeEndpoints
-                                if ep.to.isEmpty {
-                                    Text(ep.from)
-                                        .font(.subheadline).lineLimit(2)
-                                } else {
-                                    HStack(alignment: .firstTextBaseline, spacing: 6) {
-                                        Image(systemName: "circle.fill")
-                                            .font(.caption2).foregroundStyle(.green)
-                                            .frame(width: 14, alignment: .center)
-                                        Text(ep.from)
-                                            .font(.subheadline).lineLimit(2).foregroundStyle(.primary)
-                                    }
-                                    HStack(alignment: .firstTextBaseline, spacing: 6) {
-                                        Image(systemName: "mappin.circle.fill")
-                                            .font(.caption2).foregroundStyle(.red)
-                                            .frame(width: 14, alignment: .center)
-                                        Text(ep.to)
-                                            .font(.subheadline).lineLimit(2).foregroundStyle(.primary)
-                                    }
-                                }
-                                Text("\(fmtDate(f)) · \(fmtSize(f))")
-                                    .font(.caption2).foregroundStyle(.secondary)
                             }
-                            Spacer()
-                            Image(systemName: "play.circle").foregroundStyle(.blue).padding(.top, 2)
                         }
-                        .padding(.vertical, 2)
                     }
-                    }
+                    .listStyle(.insetGrouped)
                 }
             }
         }
@@ -231,9 +206,14 @@ struct GPXListView: View {
                 Button { showImporter = true } label: { Image(systemName: "folder.badge.plus") }
             }
         }
-        .onAppear { lib.refresh() }
+        .onAppear {
+            lib.refresh()
+            rebuildSections()
+        }
+        .onReceive(lib.$categories) { _ in rebuildSections() }   // 后台补扫 <name> 分类到位后重组
         .onReceive(NotificationCenter.default.publisher(for: GPXImportBus.didImport)) { _ in
             lib.refresh()
+            rebuildSections()
         }
         .sheet(isPresented: $showImporter) {
             DocumentPicker { url in GPXImportBus.receive(url: url) }
@@ -244,12 +224,70 @@ struct GPXListView: View {
         }
     }
 
+    /// 单条轨迹行：分类徽章恒显示（不明=其他），起点/终点、时间、大小
+    private func trackRow(_ f: URL) -> some View {
+        Button { viewing = f } label: {
+            HStack(alignment: .top, spacing: 8) {
+                Image(systemName: "point.topleft.down.curvedto.point.bottomright.up")
+                    .foregroundStyle(Color(uiColor: AllTracksScreen.color(for: lib.categories[f] ?? f.categoryTag ?? "其他"))).padding(.top, 2)
+                VStack(alignment: .leading, spacing: 4) {
+                    let cat = (lib.categories[f] ?? f.categoryTag.map(URL.normalizeCat)) ?? "其他"
+                    Text(cat)
+                        .font(.system(.caption2, design: .rounded)).bold()
+                        .foregroundStyle(.white)
+                        .padding(.horizontal, 6).padding(.vertical, 1.5)
+                        .background(categoryColor(cat))
+                        .clipShape(Capsule())
+                    let ep = f.routeEndpoints
+                    if ep.to.isEmpty {
+                        Text(ep.from)
+                            .font(.subheadline).lineLimit(2)
+                    } else {
+                        HStack(alignment: .firstTextBaseline, spacing: 6) {
+                            Image(systemName: "circle.fill")
+                                .font(.caption2).foregroundStyle(.green)
+                                .frame(width: 14, alignment: .center)
+                            Text(ep.from)
+                                .font(.subheadline).lineLimit(2).foregroundStyle(.primary)
+                        }
+                        HStack(alignment: .firstTextBaseline, spacing: 6) {
+                            Image(systemName: "mappin.circle.fill")
+                                .font(.caption2).foregroundStyle(.red)
+                                .frame(width: 14, alignment: .center)
+                            Text(ep.to)
+                                .font(.subheadline).lineLimit(2).foregroundStyle(.primary)
+                        }
+                    }
+                    Text("\(fmtDate(f)) · \(fmtSize(f))")
+                        .font(.caption2).foregroundStyle(.secondary)
+                }
+                Spacer()
+                Image(systemName: "play.circle").foregroundStyle(.blue).padding(.top, 2)
+            }
+            .padding(.vertical, 2)
+        }
+    }
+
+    /// 按分类分组 + 组内时间倒序；导航 → 巡航 → 其他 固定顺序
+    private func rebuildSections() {
+        var b: [String: [URL]] = [:]
+        for f in lib.files {
+            let cat = (lib.categories[f] ?? f.categoryTag.map(URL.normalizeCat)) ?? "其他"
+            b[cat, default: []].append(f)
+        }
+        for k in b.keys { b[k]?.sort { $0.trackDate > $1.trackDate } }
+        sections = ["导航", "巡航", "其他"].compactMap { c in
+            guard let fs = b[c], !fs.isEmpty else { return nil }
+            return (cat: c, files: fs)
+        }
+    }
+
     private func categoryColor(_ cat: String) -> Color {
         cat == "导航" ? .blue : cat == "巡航" ? .orange : Color(.systemGray)
     }
 
     private func statChip(_ cat: String, _ color: Color) -> some View {
-        let n = lib.categories.values.filter { $0 == cat }.count
+        let n = sections.first(where: { $0.cat == cat })?.files.count ?? 0
         return HStack(spacing: 4) {
             Circle().fill(color).frame(width: 7, height: 7)
             Text("\(cat) \(n)").font(.caption2).foregroundStyle(.secondary)
@@ -602,9 +640,9 @@ final class TraceRenderer: MKOverlayPathRenderer {
     }
 }
 
-/// 车头标记：独立屏幕坐标视图，尺寸固定 pt、不随地图缩放/俯仰/旋转变形。
-/// 位置每帧由 ReplayEngine 用 map.convert 投影到屏幕点后直接改 center（CoreAnimation 合成层，
-/// 与 overlay 的逐点重绘解耦 → 圆点跟手不卡；固定 pt → 不再被透视投影压成忽大忽小）。
+/// 车头标记绘制层：尺寸固定 pt、不随地图缩放/俯仰/旋转变形。
+/// 位置不再手动投影——由外层 CarAnnotationView 交给 MapKit 跟踪坐标，
+/// 与底图同帧合成，拖动/缩放/相机动画期间永不闪烁、永不漂移。
 @MainActor
 final class CarMarkerView: UIView {
     var pulse: Double = -1          // <0 隐藏呼吸波纹
@@ -650,6 +688,31 @@ final class CarMarkerView: UIView {
     }
 }
 
+/// 车头标注（坐标载体）：坐标更新由 MapKit 在渲染帧内完成投影定位，
+/// 替代旧的 map.convert 手动投影 + regionDidChange 手动同步（正是闪烁/漂移的根源）。
+final class CarAnnotation: NSObject, MKAnnotation {
+    var coordinate: CLLocationCoordinate2D
+    init(coord: CLLocationCoordinate2D) {
+        coordinate = coord
+        super.init()
+    }
+}
+
+/// 车头标注视图：固定 160×160 pt，内嵌 CarMarkerView 绘制层，不随地图缩放变形
+final class CarAnnotationView: MKAnnotationView {
+    let marker: CarMarkerView
+    override init(annotation: MKAnnotation?, reuseIdentifier: String?) {
+        marker = CarMarkerView(frame: CGRect(x: 0, y: 0, width: 160, height: 160))
+        super.init(annotation: annotation, reuseIdentifier: reuseIdentifier)
+        bounds = CGRect(x: 0, y: 0, width: 160, height: 160)
+        addSubview(marker)
+        canShowCallout = false
+        displayPriority = .defaultHigh
+        collisionMode = .circle
+    }
+    required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
+}
+
 /// 双模式回放引擎（MapKit 系统底图 + 自绘轨迹层）：
 /// - 动画：CADisplayLink 逐帧，发光轨迹按里程平滑生长 + 车头插值滑行
 /// - 播放：Timer 按真实时间轴逐点步进（x1/x2/x4/x8）
@@ -692,7 +755,8 @@ final class ReplayEngine: NSObject, ObservableObject, MKMapViewDelegate {
     private weak var map: MKMapView?
     private var overlay: TraceOverlay?
     private var renderer: TraceRenderer?
-    weak var carView: CarMarkerView?               // 屏幕层车头标记（地图宿主创建并持有）
+    weak var carView: CarMarkerView?               // 车头绘制层（annotation view 内嵌，引擎只改样式/波纹）
+    var carAnnotation: CarAnnotation?              // 坐标载体：改 coordinate 即移动车头，MapKit 同帧定位
     private var lastCarCoord = CLLocationCoordinate2D(latitude: 0, longitude: 0)
     private var lastHeading: Double = 0
     private var didInitialFit = false
@@ -839,10 +903,14 @@ final class ReplayEngine: NSObject, ObservableObject, MKMapViewDelegate {
         return MKOverlayRenderer(overlay: overlay)
     }
 
-    /// 地图区域变化（用户手势缩放/拖拽）：动画态由 animFrame 逐帧驱动，此处只处理静态浏览，
-    /// 让屏幕层车头标记重新投影到当前相机，避免圆点停在旧位置。
-    func mapView(_ mapView: MKMapView, regionDidChangeAnimated animated: Bool) {
-        if !animating { syncCarView(pulse: overlay?.pulsePhase ?? -1) }
+    /// 车头标注视图出列（坐标定位已全权交给 MapKit，regionDidChange 无需再手动同步）
+    func mapView(_ mapView: MKMapView, viewFor annotation: MKAnnotation) -> MKAnnotationView? {
+        guard annotation is CarAnnotation else { return nil }
+        let v = mapView.dequeueReusableAnnotationView(withIdentifier: "car") as? CarAnnotationView
+            ?? CarAnnotationView(annotation: annotation, reuseIdentifier: "car")
+        v.annotation = annotation
+        if v.marker !== carView { carView = v.marker }
+        return v
     }
 
     // MARK: 形状构造
@@ -886,11 +954,12 @@ final class ReplayEngine: NSObject, ObservableObject, MKMapViewDelegate {
         }
     }
 
-    /// 把车头标记同步到屏幕坐标（独立于 overlay 重绘，逐帧调用也不卡）。
-    /// map.convert 走相机投影，圆点始终贴在真实地面位置上；尺寸固定 pt，俯仰/缩放不变形。
+    /// 车头位置走 MKAnnotation：坐标交给 MapKit 在渲染帧内定位（与底图同帧合成），
+    /// 拖动/缩放/旋转/相机动画期间圆点钉死在真实地面坐标，无闪烁无漂移。
+    /// 本方法只负责更新坐标与样式（主题色 + 呼吸波纹相位）。
     private func syncCarView(pulse: Double) {
-        guard let map = map, let cv = carView else { return }
-        cv.center = map.convert(lastCarCoord, toPointTo: map)
+        carAnnotation?.coordinate = lastCarCoord   // 坐标先行：annotation 在地图布局后才出 view
+        guard let cv = carView else { return }
         cv.accent = ReplayStyles.theme(styleName).accent
         cv.halo = ReplayStyles.theme(styleName).halo
         cv.pulse = pulse
@@ -1438,10 +1507,13 @@ struct MapViewHost: UIViewRepresentable {
     func makeUIView(context: Context) -> MKMapView {
         let m = MKMapView()
         m.showsScale = false
-        // 车头标记独立屏幕层：固定在视图中心附近，每帧由引擎改 center，不走地图投影变形
-        let car = CarMarkerView(frame: CGRect(x: 0, y: 0, width: 160, height: 160))
-        m.addSubview(car)
-        engine.carView = car
+        // 车头标记 = MKAnnotation + 固定 160×160 pt 视图：
+        // MapKit 逐帧跟踪坐标（拖动/缩放/相机动画同帧渲染，钉死地面坐标无闪烁），
+        // 固定 pt 尺寸 → 不随缩放/俯仰变形
+        let car = CarAnnotation(coord: CLLocationCoordinate2D(latitude: 0, longitude: 0))
+        m.addAnnotation(car)
+        m.register(CarAnnotationView.self, forAnnotationViewWithReuseIdentifier: "car")
+        engine.carAnnotation = car
         engine.attach(m, track: track)
         return m
     }
@@ -1656,8 +1728,8 @@ final class AllTracksLoader: ObservableObject {
                 for u in slice {
                     guard let text = try? String(contentsOf: u, encoding: .utf8) else { continue }
                     let cat = cats[u]
-                        ?? URL.categoryPrefixFromFile(u)
-                        ?? URL.categoryPrefix(in: text)
+                        ?? URL.categoryPrefixFromFile(u).map(URL.normalizeCat)
+                        ?? URL.categoryPrefix(in: text).map(URL.normalizeCat)
                         ?? "其他"
                     let blocks = AllTracksLoader.trkBlocks(text)
                     for b in blocks {
@@ -1753,7 +1825,7 @@ final class AllTracksLoader: ObservableObject {
                 let lo = Double(Int32(bitPattern: u32(i))) / 1e6; i += 4
                 pts.append((la, lo))
             }
-            if pts.count >= 2 { out.append(RawLine(cat: cat, pts: pts)) }
+            if pts.count >= 2 { out.append(RawLine(cat: URL.normalizeCat(cat), pts: pts)) }
         }
         return out
     }
