@@ -1,5 +1,5 @@
 import Foundation
-@preconcurrency import CoreLocation
+import CoreLocation
 import HealthKit
 
 /// 一条运动记录（含轨迹）
