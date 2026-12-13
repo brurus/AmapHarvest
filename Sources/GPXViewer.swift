@@ -790,6 +790,7 @@ final class ReplayEngine: NSObject, ObservableObject, MKMapViewDelegate {
     weak var carView: CarMarkerView?               // 车头绘制层（annotation view 内嵌，引擎只改样式/波纹）
     var carAnnotation: CarAnnotation?              // 坐标载体：拖动/缩放/相机动画时 MapKit 据此跟踪圆点
     weak var carAnnotView: CarAnnotationView?      // annotation view：动画帧手动投影中心（MapKit 不会因坐标变更自动重投影）
+    var carScreen: CarMarkerView?                  // 动画态独占屏幕层：摘除 annotation 后由引擎逐帧投影，单写者无竞态
     private var lastCarCoord = CLLocationCoordinate2D(latitude: 0, longitude: 0)
     private var lastHeading: Double = 0
     private var didInitialFit = false
@@ -947,6 +948,12 @@ final class ReplayEngine: NSObject, ObservableObject, MKMapViewDelegate {
         return v
     }
 
+    /// 动画暂停态兜底：屏幕层不走 displayLink，用户拖动/缩放地图时圆点会停在旧屏幕坐标——
+    /// 区域变化结束（手势结束/惯性停）后重新投影一次，钉回地面坐标。
+    func mapView(_ mapView: MKMapView, regionDidChangeAnimated animated: Bool) {
+        if animating && animPaused { syncCarView(pulse: carScreen?.pulse ?? -1) }
+    }
+
     // MARK: 形状构造
     /// 把 [0...end] 的点按跳点切成若干连续坐标段（跳点处断开，不画穿城斜线）
     private func segmentCoords(upTo end: Int, appendCar: Bool) -> [[CLLocationCoordinate2D]] {
@@ -988,23 +995,55 @@ final class ReplayEngine: NSObject, ObservableObject, MKMapViewDelegate {
         }
     }
 
-    /// 车头定位双通道：
-    /// ① annotation.coordinate = 地面真值——用户拖动/缩放/旋转/相机动画时由 MapKit 跟踪，圆点钉死地面坐标；
-    /// ② 动画帧手动投影 view.center——MapKit 不会因静默改坐标而重投影，必须自己算；
-    ///    中心变更包在 CATransaction（禁用隐式动画）里，与地图同帧合成，闪烁根源消除。
-    private func syncCarView(pulse: Double) {
-        carAnnotation?.coordinate = lastCarCoord
-        if let map = map, let v = carAnnotView {
-            CATransaction.begin()
-            CATransaction.setDisableActions(true)
-            v.center = map.convert(lastCarCoord, toPointTo: map)
-            CATransaction.commit()
+    /// 车头定位模式切换：动画态与静态态各留唯一写入者，杜绝双写竞态。
+    /// 动画错位根因：动画帧里既改 annotation.coordinate 又手动写 view.center——
+    /// MapKit 在相机变化后按它自己的渲染节拍异步重投影 annotation（可能用上一帧相机），
+    /// 和我们的手动投影交替覆盖 → 圆点在两个位置间跳 → 错位。
+    /// 动画态：摘除 annotation，独立屏幕层 + map.convert 单写者（CATransaction 禁隐式动画）；
+    /// 静态态：恢复 annotation，MapKit 同帧合成（拖动/缩放钉死地面坐标，无漂移）。
+    private func useScreenCar() {
+        guard let map = map else { return }
+        if let ann = carAnnotation { map.removeAnnotation(ann) }
+        if carScreen == nil {
+            let v = CarMarkerView(frame: CGRect(x: 0, y: 0, width: 160, height: 160))
+            map.addSubview(v)
+            carScreen = v
         }
-        guard let cv = carView else { return }
-        cv.accent = ReplayStyles.theme(styleName).accent
-        cv.halo = ReplayStyles.theme(styleName).halo
-        cv.pulse = pulse
-        cv.setNeedsDisplay()
+        carView = carScreen
+    }
+    private func useAnnotationCar() {
+        guard let map = map else { return }
+        carScreen?.removeFromSuperview()
+        carScreen = nil
+        if let ann = carAnnotation, map.view(for: ann) == nil { map.addAnnotation(ann) }
+        carView = carAnnotView?.marker
+    }
+
+    /// 车头定位（按模式单写者）：
+    /// 动画态 → 独立屏幕层逐帧投影（annotation 已摘除，MapKit 不再异步抢写 center）；
+    /// 静态态 → annotation.coordinate = 地面真值，MapKit 同帧跟踪（拖动/缩放无漂移）。
+    /// 中心变更包在 CATransaction（禁用隐式动画）里，闪烁根源消除。
+    private func syncCarView(pulse: Double) {
+        let st = ReplayStyles.theme(styleName)
+        if animating {
+            if let map = map, let sl = carScreen {
+                CATransaction.begin()
+                CATransaction.setDisableActions(true)
+                sl.center = map.convert(lastCarCoord, toPointTo: map)
+                CATransaction.commit()
+                sl.accent = st.accent
+                sl.halo = st.halo
+                sl.pulse = pulse
+                sl.setNeedsDisplay()
+            }
+        } else {
+            carAnnotation?.coordinate = lastCarCoord
+            guard let cv = carView else { return }
+            cv.accent = st.accent
+            cv.halo = st.halo
+            cv.pulse = pulse
+            cv.setNeedsDisplay()
+        }
     }
 
     // MARK: - 高级动画预处理（参照 route-map-studio）
@@ -1350,6 +1389,7 @@ final class ReplayEngine: NSObject, ObservableObject, MKMapViewDelegate {
         camCenterInit = false
         lastCamStamp = 0
         didFitBack = false
+        useScreenCar()          // 摘 annotation → 屏幕层单写者（错位根修）
         displayLink?.invalidate()
         displayLink = CADisplayLink(target: self, selector: #selector(animFrame))
         // 显式声明高帧率区间：ProMotion(120Hz) 设备跑满 120fps，普通屏自动回落 60
@@ -1361,6 +1401,7 @@ final class ReplayEngine: NSObject, ObservableObject, MKMapViewDelegate {
         animPaused = false
         animElapsed = 0
         displayLink?.invalidate(); displayLink = nil
+        useAnnotationCar()      // 恢复 annotation：MapKit 全权跟踪静态/手势态
     }
     func setDur(_ d: Int) {
         animDur = d
