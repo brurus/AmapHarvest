@@ -88,22 +88,29 @@ final class LocationTracker: NSObject, ObservableObject, CLLocationManagerDelega
     }
 
     // MARK: - CLLocationManagerDelegate
+    // delegate 回调按协议签名是 nonisolated 的（SDK 里该协议未隔离），实现也标 nonisolated，
+    // 状态更新统一 Task { @MainActor } 跳回——满足 Swift 6 的跨 actor 一致性检查。
 
-    func locationManager(_ manager: CLLocationManager, didUpdateLocations locations: [CLLocation]) {
+    nonisolated func locationManager(_ manager: CLLocationManager, didUpdateLocations locations: [CLLocation]) {
         // 常驻实时位置：取最新有效点，更新蓝点 + 持久化最后已知位置
-        if let live = locations.last(where: { $0.horizontalAccuracy >= 0 }) {
-            currentLocation = live
-            persistLocationIfNeeded(live.coordinate)   // 供冷启动初始 region 用
+        guard let live = locations.last(where: { $0.horizontalAccuracy >= 0 }) else { return }
+        Task { @MainActor in
+            self.currentLocation = live
+            self.persistLocationIfNeeded(live.coordinate)   // 供冷启动初始 region 用
         }
     }
 
-    func locationManagerDidChangeAuthorization(_ manager: CLLocationManager) {
-        authorizationDenied = (manager.authorizationStatus == .denied
-                               || manager.authorizationStatus == .restricted)
-        accuracyReduced = (manager.accuracyAuthorization == .reducedAccuracy)
+    nonisolated func locationManagerDidChangeAuthorization(_ manager: CLLocationManager) {
+        let denied = (manager.authorizationStatus == .denied
+                      || manager.authorizationStatus == .restricted)
+        let reduced = (manager.accuracyAuthorization == .reducedAccuracy)
+        Task { @MainActor in
+            self.authorizationDenied = denied
+            self.accuracyReduced = reduced
+        }
     }
 
-    func locationManager(_ manager: CLLocationManager, didFailWithError error: Error) {
+    nonisolated func locationManager(_ manager: CLLocationManager, didFailWithError error: Error) {
         print("定位失败: \(error.localizedDescription)")
     }
 
