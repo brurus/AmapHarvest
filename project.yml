@@ -12,6 +12,7 @@ targets:
       base:
         SWIFT_VERSION: 6.0
         IPHONEOS_DEPLOYMENT_TARGET: 27.0
+        SWIFT_OBJC_BRIDGING_HEADER: BridgingHeader.h
     entitlements:
       path: AmapHarvest.entitlements
       properties:
