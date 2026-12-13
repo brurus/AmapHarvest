@@ -236,7 +236,7 @@ struct RecordScreen: View {
                         closeHistory()
                     } else {
                         // v31 修正57：松手回位与展出同曲线（临界阻尼，零过冲）。
-                        withAnimation(ContentView.sheetAnimation) { historyDrag = 0 }
+                        withAnimation(RecordScreen.sheetAnimation) { historyDrag = 0 }
                     }
                 }
         )
@@ -250,7 +250,7 @@ struct RecordScreen: View {
         historyCloseItem?.cancel()
         historyDrag = 0
         // v31 修正57：展出动画（历史卡 .move 过渡）与详情页系统 sheet 观感对齐。
-        withAnimation(ContentView.sheetAnimation) {
+        withAnimation(RecordScreen.sheetAnimation) {
             showHistory = true
         }
     }
@@ -261,7 +261,7 @@ struct RecordScreen: View {
     private func closeHistory() {
         historyCloseItem?.cancel()
         // v31 修正57：滑出与展出同曲线（临界阻尼，零过冲——原来会甩过头再荡回来）。
-        withAnimation(ContentView.sheetAnimation) {
+        withAnimation(RecordScreen.sheetAnimation) {
             historyDrag = UIScreen.main.bounds.height
         }
         let item = DispatchWorkItem {
@@ -271,7 +271,7 @@ struct RecordScreen: View {
         historyCloseItem = item
         // v31 修正57：延时必须读同一个时长常量（原来写死 0.35 是对着旧的 0.38 弹簧调的），
         // 否则曲线改 0.4 后动画还没走完节点就被摘掉，真机上看到卡片「啪」地消失。
-        DispatchQueue.main.asyncAfter(deadline: .now() + ContentView.sheetAnimationDuration, execute: item)
+        DispatchQueue.main.asyncAfter(deadline: .now() + RecordScreen.sheetAnimationDuration, execute: item)
     }
 }
 
