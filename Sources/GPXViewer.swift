@@ -832,7 +832,7 @@ final class ReplayEngine: NSObject, ObservableObject, MKMapViewDelegate {
     /// map.convert 走相机投影，圆点始终贴在真实地面位置上；尺寸固定 pt，俯仰/缩放不变形。
     private func syncCarView(pulse: Double) {
         guard let map = map, let cv = carView else { return }
-        cv.center = map.convert(lastCarCoord, toPointIn: map)
+        cv.center = map.convert(lastCarCoord, toPointTo: map)
         cv.accent = ReplayStyles.theme(styleName).accent
         cv.halo = ReplayStyles.theme(styleName).halo
         cv.pulse = pulse
