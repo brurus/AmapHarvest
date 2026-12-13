@@ -106,7 +106,9 @@ final class HealthKitManager: ObservableObject {
     private let store: HKHealthStore?
 
     init() {
+        CrashReporter.mark("store:creating diag=\(Self.entitlementDiag)")
         store = Self.entitlementOK ? HKHealthStore() : nil
+        CrashReporter.mark(store != nil ? "store:created(非nil)" : "store:created(nil降级)")
     }
 
     var isHealthDataAvailable: Bool {
@@ -154,7 +156,9 @@ final class HealthKitManager: ObservableObject {
         ]
 
         return await withCheckedContinuation { cont in
+            CrashReporter.mark("auth:requesting")
             store.requestAuthorization(toShare: shareTypes, read: readTypes) { success, _ in
+                CrashReporter.mark("auth:done success=\(success)")
                 cont.resume(returning: success)
             }
         }
@@ -165,6 +169,7 @@ final class HealthKitManager: ObservableObject {
     func fetchWorkouts(limit: Int = 50) async -> [WorkoutSummary] {
         guard let store else { cachedWorkouts = []; return [] }
         let sort = NSSortDescriptor(key: HKSampleSortIdentifierStartDate, ascending: false)
+        CrashReporter.mark("list:querying")
         let workouts: [HKWorkout] = await withCheckedContinuation { cont in
             let query = HKSampleQuery(sampleType: HKObjectType.workoutType(),
                                       predicate: nil,
@@ -178,6 +183,7 @@ final class HealthKitManager: ObservableObject {
             cachedWorkouts = []
             return []
         }
+        CrashReporter.mark("list:got \(workouts.count) 条,开始拉轨迹")
         // 并发拉取每条轨迹（TaskGroup 并行，完成后按原索引归位）
         let st = store   // 实例属性显式捕获进并发闭包
         var slots = [WorkoutSummary?](repeating: nil, count: workouts.count)
@@ -185,6 +191,7 @@ final class HealthKitManager: ObservableObject {
             for (index, workout) in workouts.enumerated() {
                 group.addTask {
                     let route = await HealthKitManager.loadRoute(store: st, workout: workout)
+                    CrashReporter.mark("routes:\(index + 1)/\(workouts.count) 完成 \(route.count) 点")
                     return (index, WorkoutSummary(
                         id: workout.uuid,
                         activityType: workout.workoutActivityType,
