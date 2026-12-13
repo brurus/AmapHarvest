@@ -100,6 +100,8 @@ final class HealthKitManager: ObservableObject {
     nonisolated static var entitlementDiag: String { healthScan.diag }
     /// 历史页/记录页用于显示「健康数据不可用」提示
     nonisolated static var healthUnavailable: Bool { !healthScan.ok }
+    /// 总判定：有 HealthKit 权限才创建 HKHealthStore
+    nonisolated private static var entitlementOK: Bool { healthScan.ok }
 
     private let store: HKHealthStore?
 
