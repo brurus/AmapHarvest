@@ -541,32 +541,54 @@ final class TraceRenderer: MKOverlayPathRenderer {
             context.setLineWidth(4.5 / zs)
             context.strokePath()
         }
-        // ── 车头光斑 + 双圈呼吸波纹 ──
-        let carPt = pt(ov.carCoord)
-        context.setFillColor(st.accent.withAlphaComponent(0.4).cgColor)
-        let halo = 13 / zs
-        context.fillEllipse(in: CGRect(x: carPt.x-halo, y: carPt.y-halo, width: 2*halo, height: 2*halo))
-        if ov.pulsePhase >= 0 {
+    }
+}
+
+/// 车头标记：独立屏幕坐标视图，尺寸固定 pt、不随地图缩放/俯仰/旋转变形。
+/// 位置每帧由 ReplayEngine 用 map.convert 投影到屏幕点后直接改 center（CoreAnimation 合成层，
+/// 与 overlay 的逐点重绘解耦 → 圆点跟手不卡；固定 pt → 不再被透视投影压成忽大忽小）。
+@MainActor
+final class CarMarkerView: UIView {
+    var pulse: Double = -1          // <0 隐藏呼吸波纹
+    var accent: UIColor = .systemBlue
+    var halo: UIColor = .systemTeal
+
+    override init(frame: CGRect) {
+        super.init(frame: frame)
+        isOpaque = false
+        backgroundColor = .clear
+        isUserInteractionEnabled = false
+    }
+    required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
+
+    override func draw(_ rect: CGRect) {
+        guard let ctx = UIGraphicsGetCurrentContext() else { return }
+        let c = CGPoint(x: rect.midX, y: rect.midY)
+        // 中心光斑（固定 13pt）
+        ctx.setFillColor(accent.withAlphaComponent(0.4).cgColor)
+        ctx.fillEllipse(in: CGRect(x: c.x-13, y: c.y-13, width: 26, height: 26))
+        // 双圈呼吸波纹（固定 pt 半径，屏幕坐标下恒定）
+        if pulse >= 0 {
             for off in [0.0, 0.5] {
-                let ph = (ov.pulsePhase + off).truncatingRemainder(dividingBy: 1)
-                let rr = (16 + 54*ph) / zs
+                let ph = (pulse + off).truncatingRemainder(dividingBy: 1)
+                let rr = 16 + 54 * ph
                 let ro = 0.75 * pow(1 - ph, 1.6)
-                let r = CGRect(x: carPt.x-rr, y: carPt.y-rr, width: 2*rr, height: 2*rr)
-                context.setFillColor(st.halo.withAlphaComponent(ro).cgColor)
-                context.fillEllipse(in: r)
-                context.setStrokeColor(st.accent.withAlphaComponent(ro).cgColor)
-                context.setLineWidth(2 / zs)
-                context.strokeEllipse(in: r)
+                let r = CGRect(x: c.x-rr, y: c.y-rr, width: 2*rr, height: 2*rr)
+                ctx.setFillColor(halo.withAlphaComponent(ro).cgColor)
+                ctx.fillEllipse(in: r)
+                ctx.setStrokeColor(accent.withAlphaComponent(ro).cgColor)
+                ctx.setLineWidth(2)
+                ctx.strokeEllipse(in: r)
             }
         }
-        // ── 车头圆标（白底彩边实心圆；圆形不随航向旋转，缩放手势下观感稳定）──
-        let cr = 8.0 / zs
-        let crect = CGRect(x: carPt.x-cr, y: carPt.y-cr, width: 2*cr, height: 2*cr)
-        context.setFillColor(UIColor.white.cgColor)
-        context.fillEllipse(in: crect)
-        context.setStrokeColor(st.accent.cgColor)
-        context.setLineWidth(3 / zs)
-        context.strokeEllipse(in: crect)
+        // 白底彩边实心圆（不随航向旋转，固定 8pt）
+        let cr: CGFloat = 8
+        let crect = CGRect(x: c.x-cr, y: c.y-cr, width: 2*cr, height: 2*cr)
+        ctx.setFillColor(UIColor.white.cgColor)
+        ctx.fillEllipse(in: crect)
+        ctx.setStrokeColor(accent.cgColor)
+        ctx.setLineWidth(3)
+        ctx.strokeEllipse(in: crect)
     }
 }
 
@@ -612,6 +634,7 @@ final class ReplayEngine: NSObject, ObservableObject, MKMapViewDelegate {
     private weak var map: MKMapView?
     private var overlay: TraceOverlay?
     private var renderer: TraceRenderer?
+    weak var carView: CarMarkerView?               // 屏幕层车头标记（地图宿主创建并持有）
     private var lastCarCoord = CLLocationCoordinate2D(latitude: 0, longitude: 0)
     private var lastHeading: Double = 0
     private var didInitialFit = false
@@ -730,6 +753,7 @@ final class ReplayEngine: NSObject, ObservableObject, MKMapViewDelegate {
         fitCameraCenter = CLLocationCoordinate2D(latitude: (minLat+maxLat)/2, longitude: (minLon+maxLon)/2)
         fitSpanW = map.visibleMapRect.size.width
         fitAlt = map.camera.altitude
+        syncCarView(pulse: overlay?.pulsePhase ?? -1)
     }
 
     /// 首次 fit 延后到 style 加载 + view 布局完成后，避免零尺寸下算出错误缩放
@@ -755,6 +779,12 @@ final class ReplayEngine: NSObject, ObservableObject, MKMapViewDelegate {
             return r
         }
         return MKOverlayRenderer(overlay: overlay)
+    }
+
+    /// 地图区域变化（用户手势缩放/拖拽）：动画态由 animFrame 逐帧驱动，此处只处理静态浏览，
+    /// 让屏幕层车头标记重新投影到当前相机，避免圆点停在旧位置。
+    func mapView(_ mapView: MKMapView, regionDidChangeAnimated animated: Bool) {
+        if !animating { syncCarView(pulse: overlay?.pulsePhase ?? -1) }
     }
 
     // MARK: 形状构造
@@ -796,6 +826,17 @@ final class ReplayEngine: NSObject, ObservableObject, MKMapViewDelegate {
         } else {
             renderer?.setNeedsDisplay()
         }
+    }
+
+    /// 把车头标记同步到屏幕坐标（独立于 overlay 重绘，逐帧调用也不卡）。
+    /// map.convert 走相机投影，圆点始终贴在真实地面位置上；尺寸固定 pt，俯仰/缩放不变形。
+    private func syncCarView(pulse: Double) {
+        guard let map = map, let cv = carView else { return }
+        cv.center = map.convert(lastCarCoord, toPointIn: map)
+        cv.accent = ReplayStyles.theme(styleName).accent
+        cv.halo = ReplayStyles.theme(styleName).halo
+        cv.pulse = pulse
+        cv.setNeedsDisplay()
     }
 
     // MARK: - 高级动画预处理（参照 route-map-studio）
@@ -1090,6 +1131,7 @@ final class ReplayEngine: NSObject, ObservableObject, MKMapViewDelegate {
         lastHeading = 0
         curSpeedKmh = speedAt(0)
         pushOverlay()
+        syncCarView(pulse: -1)
     }
     private func schedule() {
         timer?.invalidate()
@@ -1116,6 +1158,7 @@ final class ReplayEngine: NSObject, ObservableObject, MKMapViewDelegate {
             lastHeading = headingDeg(pts[idx-1].coord, pts[idx].coord)
         }
         pushOverlay()
+        syncCarView(pulse: -1)
         playInfo()
         schedule()
     }
@@ -1292,6 +1335,8 @@ final class ReplayEngine: NSObject, ObservableObject, MKMapViewDelegate {
                 fitAll()
             }
         }
+        // 车头标记走独立屏幕层：相机更新后再 convert，与底图/轨迹共用当前投影，逐帧只重绘小视图
+        syncCarView(pulse: t / 1.1)
 
         info = "动画 \(Int(progress*100))% · \(fmt(km)) / \(fmt(total))" + timeStr(min(i, pts.count-1))
         if t >= dur {
@@ -1301,6 +1346,7 @@ final class ReplayEngine: NSObject, ObservableObject, MKMapViewDelegate {
             overlay?.pulsePhase = -1
             overlay?.flowSegs = []
             pushOverlay()
+            syncCarView(pulse: -1)
             if let map = map {
                 // 收尾相机参数与拉高结束态完全一致（中心/距离/俯角/朝向），无跳变
                 let cam = MKMapCamera(lookingAtCenter: fitCameraCenter, fromDistance: fitAlt,
@@ -1334,6 +1380,10 @@ struct MapViewHost: UIViewRepresentable {
     func makeUIView(context: Context) -> MKMapView {
         let m = MKMapView()
         m.showsScale = false
+        // 车头标记独立屏幕层：固定在视图中心附近，每帧由引擎改 center，不走地图投影变形
+        let car = CarMarkerView(frame: CGRect(x: 0, y: 0, width: 160, height: 160))
+        m.addSubview(car)
+        engine.carView = car
         engine.attach(m, track: track)
         return m
     }
@@ -1357,100 +1407,104 @@ struct ReplayPlayer: View {
     }
 
     private var hud: some View {
-        VStack(spacing: 8) {
-            HStack(spacing: 8) {
-                hudButton(engine.animating ? (engine.animPaused ? "播放" : "暂停")
-                          : (engine.playing ? "暂停" : "播放"), bg: kBlue) {
-                    engine.togglePrimary()
-                }
-                hudButton(engine.animating ? "停止" : "动画", bg: kOrange) {
-                    engine.toggleAnim()
-                }
-                if engine.curSpeedKmh >= 0 {
-                    speedBadge(engine.curSpeedKmh, accent: kOrange)
-                }
-            }
-            HStack(spacing: 8) {
-                Text("倍速").font(.caption).foregroundStyle(.secondary)
-                Slider(value: $engine.mult, in: 0.25...4, step: 0.05).tint(.blue)
-                Text(String(format: "%.2fx", engine.mult))
-                    .font(.system(.caption, design: .monospaced))
-                    .frame(width: 52, alignment: .trailing)
-            }
-            HStack(spacing: 8) {
-                Text("动画时长").font(.caption).foregroundStyle(.secondary)
-                ForEach([10, 20, 40, 90], id: \.self) { d in
-                    chip("\(d)s", on: engine.animDur == d, onColor: kOrange) {
-                        engine.setDur(d)
+        // iOS 27 Liquid Glass：HUD 是浮在地图之上的控制层，用玻璃材质承载；
+        // 内部控件用胶囊填充表示状态，不再各自套玻璃——避免 glass-on-glass 损害可读性。
+        GlassEffectContainer(spacing: 10) {
+            VStack(spacing: 8) {
+                HStack(spacing: 8) {
+                    hudButton(engine.animating ? (engine.animPaused ? "播放" : "暂停")
+                              : (engine.playing ? "暂停" : "播放"), bg: kBlue) {
+                        engine.togglePrimary()
+                    }
+                    hudButton(engine.animating ? "停止" : "动画", bg: kOrange) {
+                        engine.toggleAnim()
+                    }
+                    if engine.curSpeedKmh >= 0 {
+                        speedBadge(engine.curSpeedKmh, accent: kOrange)
                     }
                 }
-            }
-            HStack(spacing: 8) {
-                Text("风格").font(.caption).foregroundStyle(.secondary)
-                ForEach(ReplayStyles.all, id: \.id) { t in
-                    chip(t.label, on: engine.styleName == t.id, onColor: t.accent) {
-                        engine.selectStyle(t.id)
-                    }
+                HStack(spacing: 8) {
+                    Text("倍速").font(.caption).foregroundStyle(.secondary)
+                    Slider(value: $engine.mult, in: 0.25...4, step: 0.05).tint(.blue)
+                    Text(String(format: "%.2fx", engine.mult))
+                        .font(.system(.caption, design: .monospaced))
+                        .frame(width: 52, alignment: .trailing)
                 }
-                chip("跟随", on: engine.followSystem, onColor: kBlue) {
-                    engine.setFollowSystem(!engine.followSystem)
-                }
-                chip("要素", on: engine.showPOIPanel, onColor: kBlue) {
-                    engine.showPOIPanel.toggle()
-                }
-            }
-            if engine.showPOIPanel {
-                VStack(spacing: 6) {
-                    HStack(spacing: 8) {
-                        Text("地图要素").font(.caption2).foregroundStyle(.secondary)
-                        Spacer()
-                        Button("全显") { engine.setAllPOI(true) }
-                            .font(.caption2)
-                        Button("全隐") { engine.setAllPOI(false) }
-                            .font(.caption2)
-                    }
-                    LazyVGrid(columns: [GridItem(.adaptive(minimum: 62), spacing: 6)], spacing: 6) {
-                        ForEach(POICatalog.all, id: \.id) { item in
-                            chip(item.label, on: engine.visiblePOI.contains(item.id), onColor: kBlue) {
-                                engine.togglePOI(item.id)
-                            }
+                HStack(spacing: 8) {
+                    Text("动画时长").font(.caption).foregroundStyle(.secondary)
+                    ForEach([10, 20, 40, 90], id: \.self) { d in
+                        chip("\(d)s", on: engine.animDur == d, onColor: kOrange) {
+                            engine.setDur(d)
                         }
                     }
                 }
-                .padding(8)
-                .background(Color(.secondarySystemBackground)).clipShape(RoundedRectangle(cornerRadius: 8))
+                HStack(spacing: 8) {
+                    Text("风格").font(.caption).foregroundStyle(.secondary)
+                    ForEach(ReplayStyles.all, id: \.id) { t in
+                        chip(t.label, on: engine.styleName == t.id, onColor: t.accent) {
+                            engine.selectStyle(t.id)
+                        }
+                    }
+                    chip("跟随", on: engine.followSystem, onColor: kBlue) {
+                        engine.setFollowSystem(!engine.followSystem)
+                    }
+                    chip("要素", on: engine.showPOIPanel, onColor: kBlue) {
+                        engine.showPOIPanel.toggle()
+                    }
+                }
+                if engine.showPOIPanel {
+                    VStack(spacing: 6) {
+                        HStack(spacing: 8) {
+                            Text("地图要素").font(.caption2).foregroundStyle(.secondary)
+                            Spacer()
+                            Button("全显") { engine.setAllPOI(true) }
+                                .font(.caption2)
+                            Button("全隐") { engine.setAllPOI(false) }
+                                .font(.caption2)
+                        }
+                        LazyVGrid(columns: [GridItem(.adaptive(minimum: 62), spacing: 6)], spacing: 6) {
+                            ForEach(POICatalog.all, id: \.id) { item in
+                                chip(item.label, on: engine.visiblePOI.contains(item.id), onColor: kBlue) {
+                                    engine.togglePOI(item.id)
+                                }
+                            }
+                        }
+                    }
+                    // 外层已是玻璃容器，去掉旧的实色底，避免实色盖住玻璃透视
+                    .padding(8)
+                }
+                Text(engine.info)
+                    .font(.system(.caption2, design: .monospaced))
+                    .foregroundStyle(.secondary)
             }
-            Text(engine.info)
-                .font(.system(.caption2, design: .monospaced))
-                .foregroundStyle(.secondary)
+            .padding(12)
+            .glassEffect(.regular, in: RoundedRectangle(cornerRadius: 22))
         }
-        .padding(12)
-        .background(Color(.systemBackground).opacity(0.92))
-        .clipShape(RoundedRectangle(cornerRadius: 12))
-        .shadow(radius: 4)
     }
 
     private func hudButton(_ t: String, bg: UIColor, action: @escaping () -> Void) -> some View {
         Button(action: action) {
             Text(t).font(.footnote.weight(.medium)).foregroundStyle(.white)
-                .padding(.horizontal, 14).padding(.vertical, 6)
-                .background(Color(bg)).clipShape(RoundedRectangle(cornerRadius: 8))
+                .padding(.horizontal, 15).padding(.vertical, 7)
+                .background(Color(bg)).clipShape(Capsule())
         }
+        .buttonStyle(.plain)
     }
     private func chip(_ t: String, on: Bool, onColor: UIColor, action: @escaping () -> Void) -> some View {
         Button(action: action) {
             Text(t).font(.caption).foregroundStyle(on ? .white : .primary)
-                .padding(.horizontal, 10).padding(.vertical, 5)
-                .background(on ? Color(onColor) : Color(.systemGray5)).clipShape(RoundedRectangle(cornerRadius: 6))
+                .padding(.horizontal, 11).padding(.vertical, 6)
+                .background(on ? Color(onColor) : Color(.systemGray5)).clipShape(Capsule())
         }
+        .buttonStyle(.plain)
     }
 
-    /// 实时车速徽章：等宽数字防跳动，橙底白字
+    /// 实时车速徽章：等宽数字防跳动，橙底胶囊
     private func speedBadge(_ kmh: Int, accent: UIColor) -> some View {
         Text("\(kmh) km/h")
             .font(.system(.caption, design: .monospaced)).bold()
             .foregroundStyle(.white)
-            .padding(.horizontal, 10).padding(.vertical, 5)
-            .background(Color(accent)).clipShape(RoundedRectangle(cornerRadius: 6))
+            .padding(.horizontal, 11).padding(.vertical, 6)
+            .background(Color(accent)).clipShape(Capsule())
     }
 }
