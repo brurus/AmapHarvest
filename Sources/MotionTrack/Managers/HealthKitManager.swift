@@ -81,11 +81,12 @@ final class HealthKitManager: ObservableObject {
             return []
         }
         // 并发拉取每条轨迹（TaskGroup 并行，完成后按原索引归位）
+        let st = store   // 实例属性显式捕获进并发闭包
         var slots = [WorkoutSummary?](repeating: nil, count: workouts.count)
         await withTaskGroup(of: (Int, WorkoutSummary).self) { group in
             for (index, workout) in workouts.enumerated() {
                 group.addTask {
-                    let route = await Self.loadRoute(store: store, workout: workout)
+                    let route = await HealthKitManager.loadRoute(store: st, workout: workout)
                     return (index, WorkoutSummary(
                         id: workout.uuid,
                         activityType: workout.workoutActivityType,
@@ -146,13 +147,13 @@ final class HealthKitManager: ObservableObject {
         let predicate = HKQuery.predicateForSamples(withStart: start, end: end,
                                                     options: [.strictStartDate])
 
-        async let stepsQ = Self.sumQuantity(
+        async let stepsQ = sumQuantity(
             type: HKObjectType.quantityType(forIdentifier: .stepCount),
             predicate: predicate, unit: .count())
-        async let caloriesQ = Self.sumQuantity(
+        async let caloriesQ = sumQuantity(
             type: HKObjectType.quantityType(forIdentifier: .activeEnergyBurned),
             predicate: predicate, unit: .kilocalorie())
-        async let hrQ = Self.heartRateSamples(predicate: predicate)
+        async let hrQ = heartRateSamples(predicate: predicate)
 
         let steps = await stepsQ
         let calories = await caloriesQ
