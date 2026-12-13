@@ -2,6 +2,9 @@ import SwiftUI
 
 @main
 struct AmapHarvestApp: App {
+    init() {
+        CrashReporter.install()   // 越早装越好：NSException 全量捕获 + 阶段标记
+    }
     var body: some Scene {
         WindowGroup {
             ContentView()
