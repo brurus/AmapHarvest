@@ -10,7 +10,7 @@ targets:
     sources: [Sources]
     settings:
       base:
-        SWIFT_VERSION: 6.0
+        SWIFT_VERSION: 5.0
         IPHONEOS_DEPLOYMENT_TARGET: 27.0
     entitlements:
       path: AmapHarvest.entitlements
