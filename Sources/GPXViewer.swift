@@ -4,6 +4,21 @@ import QuartzCore
 import Combine
 import UniformTypeIdentifiers
 
+// MARK: - 屏幕物理圆角读取（私有 KVC，各机型 39~55pt 不等；读不到回退估算值）
+
+extension UIScreen {
+    /// 设备屏幕显示圆角（iPhone 14/15 Pro ≈55，标准机型 ≈47.5，老机型 ≈39）
+    /// 私有键走 ObjC runtime 探测：responds 先行，未实现直接回退，不会崩
+    var displayCornerRadius: CGFloat {
+        let sel = NSSelectorFromString("_displayCornerRadius")
+        if responds(to: sel), let v = perform(sel)?.takeRetainedValue() {
+            if let n = v as? NSNumber { return CGFloat(n.doubleValue) }
+            if let d = v as? Double { return CGFloat(d) }
+        }
+        return 0
+    }
+}
+
 // MARK: - GPX 文件列表 + 回放页
 
 enum GPXDir {
@@ -435,13 +450,13 @@ struct GPXPlayerView: View {
         }
         .navigationTitle(selected?.name ?? (tracks.count > 1 ? "共 \(tracks.count) 条轨迹" : (tracks.first?.name ?? "轨迹")))
         .navigationBarTitleDisplayMode(.inline)
-        // 回放态：系统导航栏整个隐藏，标题/返回键改由 ReplayPlayer 顶部悬浮层呈现；
-        // 列表态：导航栏照常
-        .toolbar(selected != nil ? .hidden : .visible, for: .navigationBar)
-        .toolbarBackground(selected != nil ? .hidden : .visible, for: .navigationBar)
+        // 回放态（多轨迹选中 or 单轨迹直开）：系统导航栏整个隐藏，标题/返回键改由 ReplayPlayer 顶部悬浮层呈现；
+        // 多轨迹列表态：导航栏照常
+        .toolbar((selected != nil || tracks.count == 1) ? .hidden : .visible, for: .navigationBar)
+        .toolbarBackground((selected != nil || tracks.count == 1) ? .hidden : .visible, for: .navigationBar)
         .toolbar {
             ToolbarItem(placement: .topBarLeading) {
-                if selected == nil {
+                if selected == nil && tracks.count > 1 {
                     Button("关闭") { dismiss() }
                 }
             }
@@ -1757,16 +1772,34 @@ struct ReplayPlayer: View {
     }
 
     private var hud: some View {
-        // iOS 27 Liquid Glass：HUD 是浮在地图之上的控制层，用玻璃材质承载；
-        // 高德播放器同构：常驻只有一条主控条（播放/动画/进度/展开），调节项全部收进展开层
+        // Liquid Glass 原生形态：展开层与主控条各自独立成玻璃形状（都用 .interactive() 变体），
+        // 由 GlassEffectContainer 统一做出现/消失的形态过渡——单形状被迫长高的裁剪坑不存在了。
+        // 主控条底部圆角 = 屏幕物理圆角 - 边距，与屏幕底部圆角同心贴合（自适应各机型）
         GlassEffectContainer(spacing: 10) {
             VStack(spacing: 10) {
-                if expanded { detailPanel }
+                if expanded {
+                    detailPanel
+                        .padding(12)
+                        .glassEffect(.regular.interactive(), in: RoundedRectangle(cornerRadius: 22, style: .continuous))
+                        .transition(.opacity.combined(with: .scale(scale: 0.96, anchor: .bottom)))
+                }
                 controlBar
+                    .padding(12)
+                    .glassEffect(.regular.interactive(), in: UnevenRoundedRectangle(
+                        topLeadingRadius: 22,
+                        topTrailingRadius: 22,
+                        bottomLeadingRadius: bottomGlassRadius,
+                        bottomTrailingRadius: bottomGlassRadius,
+                        style: .continuous))
             }
-            .padding(12)
-            .glassEffect(.regular, in: RoundedRectangle(cornerRadius: 22))
         }
+    }
+
+    /// 主控条底部圆角：屏幕物理圆角减去面板到屏幕边缘的留白（水平 8 + 底 10 ≈ 同心偏移），
+    /// 读不到私有值时回退 40（覆盖主流机型区间）
+    private var bottomGlassRadius: CGFloat {
+        let screenR = UIScreen.main.displayCornerRadius
+        return screenR > 0 ? max(14, screenR - 14) : 40
     }
 
     // ── 主控条：大圆播放钮 + 动画钮 + 可拖进度条 + 百分比 + 展开钮 ──
@@ -1804,9 +1837,11 @@ struct ReplayPlayer: View {
             Button {
                 withAnimation(.spring(response: 0.3, dampingFraction: 0.85)) { expanded.toggle() }
             } label: {
-                Image(systemName: expanded ? "chevron.down" : "slider.horizontal.3")
-                    .font(.system(size: 18, weight: .medium)).foregroundStyle(.secondary)
-                    .frame(width: 28, height: 28)
+                Image(systemName: expanded ? "chevron.down.circle.fill" : "slider.horizontal.3")
+                    .font(.system(size: 20, weight: .medium))
+                    .foregroundStyle(.secondary)
+                    .frame(width: 44, height: 36)
+                    .contentShape(Rectangle())   // 整框可点，图标小时热区不打折
             }
             .buttonStyle(.plain)
         }
