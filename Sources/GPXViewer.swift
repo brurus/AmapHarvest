@@ -1664,7 +1664,7 @@ final class AllTracksLoader: ObservableObject {
             let dLo = (p.1 - last.1) * 111320 * 0.83   // 中纬度 cos≈0.83
             if dLa * dLa + dLo * dLo >= 150 * 150 { out.append(p); last = p }
         }
-        if let lastPt = pts.last, out.last != lastPt { out.append(lastPt) }
+        if let lastPt = pts.last, let outLast = out.last, outLast != lastPt { out.append(lastPt) }
         return out
     }
 
