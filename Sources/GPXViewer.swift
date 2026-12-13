@@ -59,12 +59,22 @@ private extension URL {
     var contentModDate: Date? {
         (try? resourceValues(forKeys: [.contentModificationDateKey]))?.contentModificationDate
     }
-    /// 剥离类别前缀（如「[导航] 」），返回纯轨迹名；无前缀原样返回
+    /// 剥离类别前缀，返回纯轨迹名。兼容半角 [导航] / 全角 【导航】（导航）/ 无括号「导航 xxx」
     var strippedName: String {
-        let name = deletingPathExtension().lastPathComponent
-        if name.hasPrefix("["), let r = name.firstIndex(of: "]") {
-            let rest = String(name[name.index(after: r)...]).trimmingCharacters(in: .whitespaces)
-            if !rest.isEmpty { return rest }
+        var name = deletingPathExtension().lastPathComponent
+        for (o, cl) in [("[", "]"), ("【", "】"), ("（", "）")] {
+            if name.hasPrefix(o), let r = name.range(of: cl) {
+                let rest = String(name[r.upperBound...]).trimmingCharacters(in: .whitespaces)
+                if !rest.isEmpty { name = rest; break }
+            }
+        }
+        for kw in ["导航", "巡航"] {
+            if name.hasPrefix(kw) {
+                let rest = String(name.dropFirst(kw.count))
+                    .trimmingCharacters(in: CharacterSet(charactersIn: " \t_-：:"))
+                if !rest.isEmpty { name = rest }
+                break
+            }
         }
         return name
     }
@@ -92,12 +102,23 @@ private extension URL {
         }
         return URL.categoryPrefix(in: text)
     }
-    /// 从一个字符串里取首个 [xxx] 前缀内容
+    /// 从一个字符串里取首个分类前缀。兼容：
+    /// 半角 [导航] / 全角 【导航】 / 全角（导航）/ 无括号开头「导航xxx」「巡航xxx」
     static func categoryPrefix(in text: String) -> String? {
-        guard text.contains("["),
-              let l = text.firstIndex(of: "["), let r = text.firstIndex(of: "]"), l < r else { return nil }
-        let c = String(text[text.index(after: l)..<r]).trimmingCharacters(in: .whitespaces)
-        return c.isEmpty ? nil : c
+        if text.contains("["), let l = text.firstIndex(of: "["), let r = text.firstIndex(of: "]"), l < r {
+            let c = String(text[text.index(after: l)..<r]).trimmingCharacters(in: .whitespaces)
+            if !c.isEmpty { return c }
+        }
+        for (o, cl) in [("【", "】"), ("（", "）")] {
+            if let lr = text.range(of: o), let rr = text.range(of: cl), lr.lowerBound < rr.lowerBound {
+                let c = String(text[lr.upperBound..<rr.lowerBound]).trimmingCharacters(in: .whitespaces)
+                if !c.isEmpty { return c }
+            }
+        }
+        let t = text.trimmingCharacters(in: .whitespaces)
+        if t.hasPrefix("导航") { return "导航" }
+        if t.hasPrefix("巡航") { return "巡航" }
+        return nil
     }
     /// 从文件名解析轨迹记录时间（兼容 707 拆分版与 DETAILED 版），解析不到返回 distantPast
     var trackDate: Date {
@@ -163,6 +184,8 @@ struct GPXListView: View {
     @State private var showSettings = false
     /// 按分类分好组、组内按时间倒序的列表数据
     @State private var sections: [(cat: String, files: [URL])] = []
+    /// 分类诊断行：前缀命中率 + 样例文件名
+    @State private var diagText = ""
 
     var body: some View {
         Group {
@@ -184,6 +207,10 @@ struct GPXListView: View {
                         Text("共 \(lib.files.count) 条").font(.caption2).foregroundStyle(.secondary)
                     }
                     .padding(.horizontal, 16).padding(.vertical, 8)
+                    if !diagText.isEmpty {
+                        Text(diagText).font(.caption2).foregroundStyle(.tertiary)
+                            .padding(.horizontal, 16)
+                    }
                     List {
                         ForEach(sections, id: \.cat) { sec in
                             Section("\(sec.cat) · \(sec.files.count) 条") {
@@ -269,9 +296,12 @@ struct GPXListView: View {
     }
 
     /// 按分类分组 + 组内时间倒序；导航 → 巡航 → 其他 固定顺序
+    /// 顺带产出诊断行：文件名前缀命中率 + 样例文件名，一眼定位是数据没带分类还是解析失败
     private func rebuildSections() {
         var b: [String: [URL]] = [:]
+        var fnHit = 0
         for f in lib.files {
+            if URL.categoryPrefix(in: f.lastPathComponent) != nil { fnHit += 1 }
             let cat = (lib.categories[f] ?? f.categoryTag.map(URL.normalizeCat)) ?? "其他"
             b[cat, default: []].append(f)
         }
@@ -280,6 +310,8 @@ struct GPXListView: View {
             guard let fs = b[c], !fs.isEmpty else { return nil }
             return (cat: c, files: fs)
         }
+        let sample = lib.files.first?.lastPathComponent.prefix(30) ?? ""
+        diagText = lib.files.isEmpty ? "" : "文件名带前缀 \(fnHit)/\(lib.files.count) · 样例：\(sample)"
     }
 
     private func categoryColor(_ cat: String) -> Color {
@@ -756,7 +788,8 @@ final class ReplayEngine: NSObject, ObservableObject, MKMapViewDelegate {
     private var overlay: TraceOverlay?
     private var renderer: TraceRenderer?
     weak var carView: CarMarkerView?               // 车头绘制层（annotation view 内嵌，引擎只改样式/波纹）
-    var carAnnotation: CarAnnotation?              // 坐标载体：改 coordinate 即移动车头，MapKit 同帧定位
+    var carAnnotation: CarAnnotation?              // 坐标载体：拖动/缩放/相机动画时 MapKit 据此跟踪圆点
+    weak var carAnnotView: CarAnnotationView?      // annotation view：动画帧手动投影中心（MapKit 不会因坐标变更自动重投影）
     private var lastCarCoord = CLLocationCoordinate2D(latitude: 0, longitude: 0)
     private var lastHeading: Double = 0
     private var didInitialFit = false
@@ -903,12 +936,13 @@ final class ReplayEngine: NSObject, ObservableObject, MKMapViewDelegate {
         return MKOverlayRenderer(overlay: overlay)
     }
 
-    /// 车头标注视图出列（坐标定位已全权交给 MapKit，regionDidChange 无需再手动同步）
+    /// 车头标注视图出列：坐标真值 + 动画帧手动投影双通道，regionDidChange 无需参与
     func mapView(_ mapView: MKMapView, viewFor annotation: MKAnnotation) -> MKAnnotationView? {
         guard annotation is CarAnnotation else { return nil }
         let v = mapView.dequeueReusableAnnotationView(withIdentifier: "car") as? CarAnnotationView
             ?? CarAnnotationView(annotation: annotation, reuseIdentifier: "car")
         v.annotation = annotation
+        carAnnotView = v
         if v.marker !== carView { carView = v.marker }
         return v
     }
@@ -954,11 +988,18 @@ final class ReplayEngine: NSObject, ObservableObject, MKMapViewDelegate {
         }
     }
 
-    /// 车头位置走 MKAnnotation：坐标交给 MapKit 在渲染帧内定位（与底图同帧合成），
-    /// 拖动/缩放/旋转/相机动画期间圆点钉死在真实地面坐标，无闪烁无漂移。
-    /// 本方法只负责更新坐标与样式（主题色 + 呼吸波纹相位）。
+    /// 车头定位双通道：
+    /// ① annotation.coordinate = 地面真值——用户拖动/缩放/旋转/相机动画时由 MapKit 跟踪，圆点钉死地面坐标；
+    /// ② 动画帧手动投影 view.center——MapKit 不会因静默改坐标而重投影，必须自己算；
+    ///    中心变更包在 CATransaction（禁用隐式动画）里，与地图同帧合成，闪烁根源消除。
     private func syncCarView(pulse: Double) {
-        carAnnotation?.coordinate = lastCarCoord   // 坐标先行：annotation 在地图布局后才出 view
+        carAnnotation?.coordinate = lastCarCoord
+        if let map = map, let v = carAnnotView {
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            v.center = map.convert(lastCarCoord, toPointTo: map)
+            CATransaction.commit()
+        }
         guard let cv = carView else { return }
         cv.accent = ReplayStyles.theme(styleName).accent
         cv.halo = ReplayStyles.theme(styleName).halo
