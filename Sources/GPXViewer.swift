@@ -1577,6 +1577,8 @@ final class AllTracksLoader: ObservableObject {
     @Published var pointCount = 0
     @Published var loading = false
     @Published var diag = ""
+    /// 全量重建信号：force 刷新时 +1，地图层据此清空重加；增量加载不动它
+    @Published var revision = 0
 
     nonisolated init() {}
 
@@ -1590,66 +1592,80 @@ final class AllTracksLoader: ObservableObject {
     func load(urls: [URL], categories: [URL: String], force: Bool = false) async {
         // 同一批文件已扫过且非强制刷新 → 直接跳过，消除切换卡顿/重复加载
         if !force && didLoad && urls.count == loadedFileCount { return }
-        loading = true; diag = "准备扫描 \(urls.count) 个文件…"
+        if force {
+            revision += 1
+            groups = []
+            counts = [:]
+            pointCount = 0
+        }
+        loading = true
+        diag = "准备扫描 \(urls.count) 个文件…"
+        didLoad = false
+        loadedFileCount = urls.count
+
+        // 渐进式：每批 24 文件扫完立刻回主线程画线，不等全部扫完
+        // 优先级 utility：不与单条轨迹解析（userInitiated）抢后台线程池
         let snapshot = urls
         let cats = categories
-        let raw: [RawLine] = await Task.detached(priority: .userInitiated) {
-            // 分批并发（每批 24 个）：避免一次开 707 个 task 造成调度/内存压力
-            func scanOne(_ u: URL) -> [RawLine] {
-                guard let text = try? String(contentsOf: u, encoding: .utf8) else { return [] }
-                let cat = cats[u]
-                    ?? URL.categoryPrefixFromFile(u)
-                    ?? URL.categoryPrefix(in: text)
-                    ?? "其他"
-                let blocks = AllTracksLoader.trkBlocks(text)
-                var seg: [RawLine] = []
-                for b in blocks {
-                    let pts = GPXImporter.scanPoints(b).map { ($0.lat, $0.lon) }
-                    if pts.count >= 2 { seg.append(RawLine(cat: cat, pts: pts)) }
+        var cnt: [String: Int] = counts
+        var total = pointCount
+        var done = 0
+        let batch = 24
+        var i = 0
+        while i < snapshot.count {
+            let end = min(i + batch, snapshot.count)
+            let slice = Array(snapshot[i..<end])
+            let raw = await Task.detached(priority: .utility) {
+                var out: [RawLine] = []
+                for u in slice {
+                    guard let text = try? String(contentsOf: u, encoding: .utf8) else { continue }
+                    let cat = cats[u]
+                        ?? URL.categoryPrefixFromFile(u)
+                        ?? URL.categoryPrefix(in: text)
+                        ?? "其他"
+                    let blocks = AllTracksLoader.trkBlocks(text)
+                    for b in blocks {
+                        let pts = GPXImporter.scanPoints(b).map { ($0.lat, $0.lon) }
+                        if pts.count >= 2 { out.append(RawLine(cat: cat, pts: AllTracksLoader.thin(pts))) }
+                    }
                 }
-                return seg
+                return out
+            }.value
+            // 主线程构造这一批 polyline（抽稀后每批仅数千点，<20ms）
+            var newLines: [LineLine] = []
+            for r in raw {
+                var coords = [CLLocationCoordinate2D]()
+                coords.reserveCapacity(r.pts.count)
+                for (la, lo) in r.pts { coords.append(CLLocationCoordinate2D(latitude: la, longitude: lo)) }
+                newLines.append(LineLine(cat: r.cat, polyline: MKPolyline(coordinates: &coords, count: coords.count)))
+                cnt[r.cat, default: 0] += 1
+                total += coords.count
             }
-            var out: [RawLine] = []
-            let batch = 24
-            var i = 0
-            while i < snapshot.count {
-                let end = min(i + batch, snapshot.count)
-                let slice = Array(snapshot[i..<end])
-                let parts = await withTaskGroup(of: [RawLine].self) { group -> [[RawLine]] in
-                    for u in slice { group.addTask { scanOne(u) } }
-                    var acc: [[RawLine]] = []
-                    for await r in group { acc.append(r) }
-                    return acc
-                }
-                for p in parts { out.append(contentsOf: p) }
-                i = end
-            }
-            return out
-        }.value
-
-        var built: [LineLine] = []
-        var cnt: [String: Int] = [:]
-        var total = 0
-        for r in raw {
-            var coords = [CLLocationCoordinate2D]()
-            coords.reserveCapacity(r.pts.count)
-            for (la, lo) in r.pts { coords.append(CLLocationCoordinate2D(latitude: la, longitude: lo)) }
-            let pl = MKPolyline(coordinates: &coords, count: coords.count)
-            built.append(LineLine(cat: r.cat, polyline: pl))
-            cnt[r.cat, default: 0] += 1
-            total += coords.count
+            groups.append(contentsOf: newLines)
+            counts = cnt
+            pointCount = total
+            done = end
+            diag = "已扫 \(done)/\(urls.count) 文件 · \(groups.count) 段 · \(total) 点"
+            i = end
         }
-        groups = built
-        counts = cnt
-        pointCount = total
-        didLoad = true
-        loadedFileCount = urls.count
         loading = false
-        if built.isEmpty {
-            diag = "扫描 \(urls.count) 文件后无轨迹点，请确认已导入 GPX"
-        } else {
-            diag = "\(urls.count) 文件 · \(built.count) 段 · \(total) 点"
+        didLoad = true
+        diag = "\(urls.count) 文件 · \(groups.count) 段 · \(total) 点"
+        if groups.isEmpty { diag = "扫描 \(urls.count) 文件后无轨迹点，请确认已导入 GPX" }
+    }
+
+    /// 全国视野抽稀：相邻点距离 <150m 丢弃，保留首尾点；点数降一个量级，主线程构造与渲染负担大减
+    nonisolated private static func thin(_ pts: [(Double, Double)]) -> [(Double, Double)] {
+        guard pts.count > 3 else { return pts }
+        var out: [(Double, Double)] = [pts[0]]
+        var last = pts[0]
+        for p in pts.dropFirst() {
+            let dLa = (p.0 - last.0) * 110540
+            let dLo = (p.1 - last.1) * 111320 * 0.83   // 中纬度 cos≈0.83
+            if dLa * dLa + dLo * dLo >= 150 * 150 { out.append(p); last = p }
         }
+        if let lastPt = pts.last, out.last != lastPt { out.append(lastPt) }
+        return out
     }
 
     /// 拆 <trk> 块；无 <trk> 则整篇当一块
@@ -1690,31 +1706,34 @@ struct AllTracksMap: UIViewRepresentable {
 
     func updateUIView(_ m: MKMapView, context: Context) {
         let desired = loader.groups
-        let current = context.coordinator.applied
-        // 只在一批新数据到达时重建 overlay（用 id 集合比对，避免每帧重加）
-        let desiredIds = Set(desired.map { $0.id })
-        let currentIds = Set(current.map { $0.id })
-        if desiredIds != currentIds {
-            let old = m.overlays.compactMap { $0 as? MKPolyline }
-            m.removeOverlays(old)
-            context.coordinator.catMap = [:]
-            for g in desired {
-                m.addOverlay(g.polyline)
-                context.coordinator.catMap[ObjectIdentifier(g.polyline)] = g.cat
-            }
-            context.coordinator.applied = desired
-            if !desired.isEmpty {
-                var rect = desired[0].polyline.boundingMapRect
-                for g in desired.dropFirst() { rect = rect.union(g.polyline.boundingMapRect) }
-                // 首次定位不做动画：animated=true 在大范围全国视野下会逐帧重绘，切 tab 时明显卡顿
-                m.setVisibleMapRect(rect, edgePadding: UIEdgeInsets(top: 70, left: 40, bottom: 120, right: 40), animated: false)
-            }
+        let co = context.coordinator
+        // force 刷新（revision 变化）→ 全量重建
+        if co.lastRevision != loader.revision {
+            co.lastRevision = loader.revision
+            co.added.removeAll()
+            co.catMap.removeAll()
+            m.removeOverlays(m.overlays)
+        }
+        // 渐进式增量：只添加没加过的新线（ObjectIdentifier 每次加载都是新对象）
+        var fresh: [LineLine] = []
+        for g in desired where co.added.contains(ObjectIdentifier(g.polyline)) == false {
+            co.added.insert(ObjectIdentifier(g.polyline))
+            co.catMap[ObjectIdentifier(g.polyline)] = g.cat
+            fresh.append(g)
+        }
+        if !fresh.isEmpty {
+            m.addOverlays(fresh.map { $0.polyline })
+            // 累计 bounding fit：线陆续铺开时视野随之扩展（无动画，避免逐帧重绘卡顿）
+            var rect = desired[0].polyline.boundingMapRect
+            for g in desired.dropFirst() { rect = rect.union(g.polyline.boundingMapRect) }
+            m.setVisibleMapRect(rect, edgePadding: UIEdgeInsets(top: 70, left: 40, bottom: 120, right: 40), animated: false)
         }
     }
 
     final class Coordinator: NSObject, MKMapViewDelegate {
-        var applied: [LineLine] = []
+        var added: Set<ObjectIdentifier> = []
         var catMap: [ObjectIdentifier: String] = [:]
+        var lastRevision = 0
         func mapView(_ mapView: MKMapView, rendererFor overlay: MKOverlay) -> MKOverlayRenderer {
             guard let pl = overlay as? MKPolyline else { return MKOverlayRenderer(overlay: overlay) }
             let r = MKPolylineRenderer(polyline: pl)
