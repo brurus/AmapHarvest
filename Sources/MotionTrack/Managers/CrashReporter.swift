@@ -9,11 +9,12 @@ enum CrashReporter {
     private static let stageKey = "zd_hk_stage"
 
     /// App 启动时调用一次（AmapHarvestApp.init）
+    /// 注意：C 函数指针闭包不能捕获任何上下文——key 必须用字面量
     static func install() {
         NSSetUncaughtExceptionHandler { ex in
             let stack = ex.callStackSymbols.prefix(30).joined(separator: "\n")
             let report = "[\(ex.name.rawValue)] \(ex.reason ?? "-")\n\(stack)"
-            UserDefaults.standard.set(String(report.prefix(4000)), forKey: crashKey)
+            UserDefaults.standard.set(String(report.prefix(4000)), forKey: "zd_last_crash")
         }
     }
 
