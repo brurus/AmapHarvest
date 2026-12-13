@@ -19,6 +19,7 @@ enum GPXDir {
 @MainActor
 final class GPXLibrary: ObservableObject {
     @Published var files: [URL] = []
+    @Published var categories: [URL: String] = [:]   // 分类预加载缓存，避免列表逐行读盘
     @Published var importedNotice: String?
 
     /// 允许在 View 的 @StateObject 默认初始化器（nonisolated 上下文）里构造
@@ -30,10 +31,15 @@ final class GPXLibrary: ObservableObject {
             at: GPXDir.url, includingPropertiesForKeys: [.contentModificationDateKey])) ?? [])
             .filter { $0.pathExtension.lowercased() == "gpx" }
             .map { (url: $0, date: $0.trackDate) }
-        files = parsed.sorted { a, b in
+        let ordered = parsed.sorted { a, b in
             if a.date != b.date { return a.date > b.date }
             return (a.url.contentModDate ?? .distantPast) > (b.url.contentModDate ?? .distantPast)
         }.map { $0.url }
+        files = ordered
+        // 分类一次性预加载：文件名前缀优先，缺前缀时读文件头 <name>
+        var cats: [URL: String] = [:]
+        for u in ordered { if let c = u.categoryTag { cats[u] = c } }
+        categories = cats
     }
 }
 
@@ -50,11 +56,28 @@ private extension URL {
         }
         return name
     }
-    /// 类别前缀内容（导航/巡航/其他），无前缀返回 nil
+    /// 类别前缀（导航/巡航/其他）：文件名前缀优先，无前缀时读 GPX 内部 <name> 兜底
     var categoryTag: String? {
         let name = deletingPathExtension().lastPathComponent
-        guard name.hasPrefix("["), let r = name.firstIndex(of: "]") else { return nil }
-        return String(name[name.index(after: name.startIndex)..<r])
+        if let c = URL.categoryPrefix(in: name) { return c }
+        // 旧包文件名无前缀：读文件头 8KB 抓 <nav><name>[类别]…，兼容 internal name 分类
+        guard let fh = try? FileHandle(forReadingFrom: self),
+              let head = try? fh.read(upToCount: 8192),
+              let text = String(data: head, encoding: .utf8) else { return nil }
+        try? fh.close()
+        // 优先取 <name> 标签内容，其次全文首个方括号前缀
+        if let ns = text.range(of: "<name>"), let ne = text.range(of: "</name>"), ns.lowerBound < ne.lowerBound {
+            let inner = String(text[ns.upperBound..<ne.lowerBound])
+            if let c = URL.categoryPrefix(in: inner) { return c }
+        }
+        return URL.categoryPrefix(in: text)
+    }
+    /// 从一个字符串里取首个 [xxx] 前缀内容
+    static func categoryPrefix(in text: String) -> String? {
+        guard text.hasPrefix("[") || text.contains("["),
+              let l = text.firstIndex(of: "["), let r = text.firstIndex(of: "]"), l < r else { return nil }
+        let c = String(text[text.index(after: l)..<r]).trimmingCharacters(in: .whitespaces)
+        return c.isEmpty ? nil : c
     }
     /// 从文件名解析轨迹记录时间（兼容 707 拆分版与 DETAILED 版），解析不到返回 distantPast
     var trackDate: Date {
@@ -135,15 +158,13 @@ struct GPXListView: View {
                             Image(systemName: "point.topleft.down.curvedto.point.bottomright.up")
                                 .foregroundStyle(.blue).padding(.top, 2)
                             VStack(alignment: .leading, spacing: 4) {
-                                if let cat = f.categoryTag {
+                                if let cat = lib.categories[f] {
                                     Text(cat)
                                         .font(.system(.caption2, design: .rounded)).bold()
                                         .foregroundStyle(.white)
                                         .padding(.horizontal, 6).padding(.vertical, 1.5)
-                                        .background(cat == "导航" ? Color.blue
-                                                  : cat == "巡航" ? Color.orange
-                                                  : Color(.systemGray))
-                                        .clipShape(RoundedRectangle(cornerRadius: 4))
+                                        .background(categoryColor(cat))
+                                        .clipShape(Capsule())
                                 }
                                 let ep = f.routeEndpoints
                                 if ep.to.isEmpty {
@@ -196,6 +217,10 @@ struct GPXListView: View {
         .sheet(item: $viewing) { url in
             NavigationStack { GPXPlayerView(url: url) }
         }
+    }
+
+    private func categoryColor(_ cat: String) -> Color {
+        cat == "导航" ? .blue : cat == "巡航" ? .orange : Color(.systemGray)
     }
 
     private func fmtSize(_ u: URL) -> String {
@@ -1506,5 +1531,188 @@ struct ReplayPlayer: View {
             .foregroundStyle(.white)
             .padding(.horizontal, 11).padding(.vertical, 6)
             .background(Color(accent)).clipShape(Capsule())
+    }
+}
+
+// MARK: - 全景叠加图（所有轨迹画在一张地图上）
+
+/// 后台扫描所有 GPX 的坐标，按分类分组。每条轨迹独立成段，避免跨轨迹连线。
+@MainActor
+final class AllTracksLoader: ObservableObject {
+    @Published var groups: [LineLine] = []
+    @Published var counts: [String: Int] = [:]
+    @Published var pointCount = 0
+    @Published var loading = false
+    @Published var diag = ""
+
+    nonisolated init() {}
+
+    /// 用 Sendable 纯值在后台扫点，主线程再构造 MKPolyline（MK 类型非 Sendable）
+    private struct RawLine: Sendable { let cat: String; let pts: [(Double, Double)] }
+
+    func load(urls: [URL], categories: [URL: String]) async {
+        loading = true; diag = ""
+        let snapshot = urls
+        let cats = categories
+        let raw: [RawLine] = await Task.detached(priority: .userInitiated) {
+            var out: [RawLine] = []
+            for u in snapshot {
+                guard let text = try? String(contentsOf: u, encoding: .utf8) else { continue }
+                let cat = cats[u] ?? URL.categoryPrefix(in: text) ?? "其他"
+                // 每个 <trk> 一段；无 trk 结构则全文一段
+                let blocks = AllTracksLoader.trkBlocks(text)
+                for b in blocks {
+                    let pts = GPXImporter.scanPoints(b).map { ($0.lat, $0.lon) }
+                    if pts.count >= 2 { out.append(RawLine(cat: cat, pts: pts)) }
+                }
+            }
+            return out
+        }.value
+
+        var built: [LineLine] = []
+        var cnt: [String: Int] = [:]
+        var total = 0
+        for r in raw {
+            var coords = [CLLocationCoordinate2D]()
+            coords.reserveCapacity(r.pts.count)
+            for (la, lo) in r.pts { coords.append(CLLocationCoordinate2D(latitude: la, longitude: lo)) }
+            let pl = MKPolyline(coordinates: &coords, count: coords.count)
+            built.append(LineLine(cat: r.cat, polyline: pl))
+            cnt[r.cat, default: 0] += 1
+            total += coords.count
+        }
+        groups = built
+        counts = cnt
+        pointCount = total
+        loading = false
+        diag = "\(built.count) 段轨迹 · \(total) 点"
+    }
+
+    /// 拆 <trk> 块；无 <trk> 则整篇当一块
+    nonisolated static func trkBlocks(_ text: String) -> [String] {
+        let re = try? NSRegularExpression(pattern: "<trk\\b[^>]*>([\\s\\S]*?)</trk>")
+        guard let re = re else { return [text] }
+        let ns = text as NSString
+        let ms = re.matches(in: text, range: NSRange(text.startIndex..., in: text))
+        if ms.isEmpty { return [text] }
+        return ms.map { ns.substring(with: $0.range(at: 1)) }
+    }
+}
+
+/// 单条轨迹段（分类 + 折线）
+struct LineLine: Identifiable {
+    let id = UUID()
+    let cat: String
+    let polyline: MKPolyline
+}
+
+/// 全景地图：系统底图 + 三色折线叠加 + 净化 POI + 一次性 fitAll
+struct AllTracksMap: UIViewRepresentable {
+    @ObservedObject var loader: AllTracksLoader
+
+    func makeCoordinator() -> Coordinator { Coordinator() }
+
+    func makeUIView(context: Context) -> MKMapView {
+        let m = MKMapView()
+        m.showsScale = false
+        let shown = POICatalog.all.filter { POICatalog.defaultVisible.contains($0.id) }.map { $0.category }
+        let conf = MKStandardMapConfiguration()
+        conf.pointOfInterestFilter = MKPointOfInterestFilter(including: shown)
+        conf.emphasisStyle = .default
+        m.preferredConfiguration = conf
+        m.delegate = context.coordinator
+        return m
+    }
+
+    func updateUIView(_ m: MKMapView, context: Context) {
+        let desired = loader.groups
+        let current = context.coordinator.applied
+        // 只在一批新数据到达时重建 overlay（用 id 集合比对，避免每帧重加）
+        let desiredIds = Set(desired.map { $0.id })
+        let currentIds = Set(current.map { $0.id })
+        if desiredIds != currentIds {
+            let old = m.overlays.compactMap { $0 as? MKPolyline }
+            m.removeOverlays(old)
+            context.coordinator.catMap = [:]
+            for g in desired {
+                m.addOverlay(g.polyline)
+                context.coordinator.catMap[ObjectIdentifier(g.polyline)] = g.cat
+            }
+            context.coordinator.applied = desired
+            if !desired.isEmpty {
+                var rect = desired[0].polyline.boundingMapRect
+                for g in desired.dropFirst() { rect = rect.union(g.polyline.boundingMapRect) }
+                m.setVisibleMapRect(rect, edgePadding: UIEdgeInsets(top: 70, left: 40, bottom: 120, right: 40), animated: true)
+            }
+        }
+    }
+
+    final class Coordinator: NSObject, MKMapViewDelegate {
+        var applied: [LineLine] = []
+        var catMap: [ObjectIdentifier: String] = [:]
+        func mapView(_ mapView: MKMapView, rendererFor overlay: MKOverlay) -> MKOverlayRenderer {
+            guard let pl = overlay as? MKPolyline else { return MKOverlayRenderer(overlay: overlay) }
+            let r = MKPolylineRenderer(polyline: pl)
+            let cat = catMap[ObjectIdentifier(pl)] ?? "其他"
+            r.strokeColor = AllTracksScreen.color(for: cat).withAlphaComponent(0.75)
+            r.lineWidth = cat == "导航" ? 2.2 : 2.0
+            return r
+        }
+    }
+}
+
+/// 全景页外壳：进度、统计、图例、刷新
+struct AllTracksScreen: View {
+    @StateObject private var loader = AllTracksLoader()
+    @StateObject private var lib = GPXLibrary()
+    @Environment(\.colorScheme) private var colorScheme
+
+    var body: some View {
+        ZStack(alignment: .top) {
+            AllTracksMap(loader: loader).ignoresSafeArea()
+            VStack(spacing: 10) {
+                HStack(spacing: 12) {
+                    Label("全景轨迹", systemImage: "map").font(.headline)
+                    Spacer()
+                    Button { Task { await reload() } } label: {
+                        Image(systemName: "arrow.clockwise")
+                    }
+                    .buttonStyle(.glass)
+                }
+                HStack(spacing: 14) {
+                    legend(.blue, "导航 \(loader.counts["导航"] ?? 0)")
+                    legend(.orange, "巡航 \(loader.counts["巡航"] ?? 0)")
+                    legend(.gray, "其他 \(loader.counts["其他"] ?? 0)")
+                }
+                Text(loader.diag).font(.caption2).foregroundStyle(.secondary)
+                if loader.loading { ProgressView().scaleEffect(0.8) }
+            }
+            .padding(12)
+            .glassEffect(.regular, in: RoundedRectangle(cornerRadius: 20))
+            .padding(.horizontal, 12)
+            .padding(.top, 8)
+        }
+        .navigationTitle("全景")
+        .navigationBarTitleDisplayMode(.inline)
+        .task { await reload() }
+        .onReceive(NotificationCenter.default.publisher(for: GPXImportBus.didImport)) { _ in
+            Task { await reload() }
+        }
+    }
+
+    @MainActor private func reload() async {
+        lib.refresh()
+        await loader.load(urls: lib.files, categories: lib.categories)
+    }
+
+    private func legend(_ c: Color, _ t: String) -> some View {
+        HStack(spacing: 4) {
+            Circle().fill(c).frame(width: 8, height: 8)
+            Text(t).font(.caption2).foregroundStyle(.secondary)
+        }
+    }
+
+    static func color(for cat: String) -> UIColor {
+        cat == "导航" ? UIColor.systemBlue : cat == "巡航" ? UIColor.systemOrange : UIColor.systemGray
     }
 }
