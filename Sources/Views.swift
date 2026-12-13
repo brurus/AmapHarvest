@@ -1,11 +1,14 @@
 import SwiftUI
 
 struct ContentView: View {
-    @State private var showSettings = false
-
     var body: some View {
-        NavigationStack {
-            GPXListView()
+        TabView {
+            Tab("轨迹列表", systemImage: "list.bullet") {
+                NavigationStack { GPXListView() }
+            }
+            Tab("全景地图", systemImage: "map") {
+                NavigationStack { AllTracksScreen() }
+            }
         }
     }
 }
