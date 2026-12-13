@@ -12,6 +12,10 @@ targets:
       base:
         SWIFT_VERSION: 6.0
         IPHONEOS_DEPLOYMENT_TARGET: 27.0
+    entitlements:
+      path: AmapHarvest.entitlements
+      properties:
+        com.apple.developer.healthkit: true
     info:
       path: Info.plist
       properties:
@@ -21,6 +25,12 @@ targets:
         LSSupportsOpeningDocumentsInPlace: true
         NSAppTransportSecurity:
           NSAllowsArbitraryLoads: true
+        NSHealthShareUsageDescription: 读取历史运动记录，用于轨迹列表与回放
+        NSHealthUpdateUsageDescription: 保存运动记录
+        NSLocationWhenInUseUsageDescription: 在地图上显示当前位置蓝点
+        NSLocationAlwaysAndWhenInUseUsageDescription: 持续定位以显示实时位置
+        UIBackgroundModes:
+          - location
         CFBundleDocumentTypes:
           - CFBundleTypeName: GPX Track
             LSHandlerRank: Alternate
