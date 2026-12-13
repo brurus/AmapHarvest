@@ -4,7 +4,6 @@ import Foundation
 // 仅用于「检测」，不碰 delegate / isScrollEnabled，不改任何滚动行为与视觉。
 import UIKit
 
-@MainActor
 struct HistoryView: View {
     @StateObject private var health = HealthKitManager.shared
     // v31 修正38：**从单例缓存取初值**——历史卡每次打开都重建本视图，@State 会清零；
@@ -99,25 +98,9 @@ struct HistoryView: View {
                     // ScrollView 不会），否则已加载但无记录时是一片空白
                     VStack {
                         Spacer(minLength: 0)
-                        if HealthKitManager.healthUnavailable {
-                            VStack(spacing: 4) {
-                                Label("当前签名未含 HealthKit 权限，健康数据不可用", systemImage: "heart.slash")
-                                    .font(.subheadline)
-                                    .foregroundStyle(.secondary)
-                                Text("检测详情：\(HealthKitManager.entitlementDiag) · 阶段：\(CrashReporter.lastStage ?? "-")")
-                                    .font(.caption2)
-                                    .foregroundStyle(.tertiary)
-                            }
-                        } else {
-                            VStack(spacing: 4) {
-                                Text("暂无运动记录")
-                                    .font(.subheadline)
-                                    .foregroundStyle(.secondary)
-                                Text("检测：\(HealthKitManager.entitlementDiag) · 数据源可用：\(HealthKitManager.shared.isHealthDataAvailable ? "是" : "否") · 阶段：\(CrashReporter.lastStage ?? "-")")
-                                    .font(.caption2)
-                                    .foregroundStyle(.tertiary)
-                            }
-                        }
+                        Text("暂无运动记录")
+                            .font(.subheadline)
+                            .foregroundStyle(.secondary)
                         Spacer(minLength: 0)
                     }
                 } else {
@@ -261,13 +244,15 @@ struct HistoryView: View {
     }
 
     private func load() {
-        Task {
-            guard await health.requestAuthorization() else {
+        health.requestAuthorization { ok in
+            if ok {
+                health.fetchWorkouts { list in
+                    workouts = list
+                    didLoad = true
+                }
+            } else {
                 didLoad = true
-                return
             }
-            workouts = await health.fetchWorkouts()
-            didLoad = true
         }
     }
 }
@@ -281,7 +266,7 @@ struct HistoryView: View {
 /// 不能标 private：同文件内被 HistoryView.body 的 .preference / .onPreferenceChange 引用；
 /// 且命名前缀 History 表明其归属（修正32 教训：文件作用域 private 类型会牵连访问控制编译错）。
 struct HistoryScrollOffsetPreferenceKey: PreferenceKey {
-    static let defaultValue: CGFloat = 0
+    static var defaultValue: CGFloat = 0
     static func reduce(value: inout CGFloat, nextValue: () -> CGFloat) {
         value = nextValue()
     }
