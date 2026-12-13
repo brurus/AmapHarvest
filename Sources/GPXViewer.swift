@@ -8,13 +8,12 @@ import UniformTypeIdentifiers
 
 extension UIScreen {
     /// 设备屏幕显示圆角（iPhone 14/15 Pro ≈55，标准机型 ≈47.5，老机型 ≈39）
-    /// 私有键走 ObjC runtime 探测：responds 先行，未实现直接回退，不会崩
+    /// 注意：_displayCornerRadius 返回 CGFloat 基本类型，不能用 performSelector（基本类型
+    /// 返回值会被当成对象指针 → 野指针崩溃）；必须走 KVC，装箱后取值，responds 先行探测
     var displayCornerRadius: CGFloat {
         let sel = NSSelectorFromString("_displayCornerRadius")
-        if responds(to: sel), let v = perform(sel)?.takeRetainedValue() {
-            if let n = v as? NSNumber { return CGFloat(n.doubleValue) }
-            if let d = v as? Double { return CGFloat(d) }
-        }
+        guard responds(to: sel) else { return 0 }
+        if let n = (try? value(forKey: "_displayCornerRadius")) as? CGFloat, n > 0 { return n }
         return 0
     }
 }
