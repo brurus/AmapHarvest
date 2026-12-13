@@ -1787,9 +1787,9 @@ struct ReplayPlayer: View {
                     .padding(12)
                     .glassEffect(.regular.interactive(), in: UnevenRoundedRectangle(
                         topLeadingRadius: 22,
-                        topTrailingRadius: 22,
                         bottomLeadingRadius: bottomGlassRadius,
                         bottomTrailingRadius: bottomGlassRadius,
+                        topTrailingRadius: 22,
                         style: .continuous))
             }
         }
