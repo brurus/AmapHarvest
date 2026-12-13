@@ -265,7 +265,7 @@ struct HistoryView: View {
 /// 不能标 private：同文件内被 HistoryView.body 的 .preference / .onPreferenceChange 引用；
 /// 且命名前缀 History 表明其归属（修正32 教训：文件作用域 private 类型会牵连访问控制编译错）。
 struct HistoryScrollOffsetPreferenceKey: PreferenceKey {
-    static var defaultValue: CGFloat = 0
+    static let defaultValue: CGFloat = 0
     static func reduce(value: inout CGFloat, nextValue: () -> CGFloat) {
         value = nextValue()
     }
