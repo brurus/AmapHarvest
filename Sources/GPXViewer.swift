@@ -7,13 +7,40 @@ import UniformTypeIdentifiers
 // MARK: - 屏幕物理圆角读取（私有 KVC，各机型 39~55pt 不等；读不到回退估算值）
 
 extension UIScreen {
-    /// 设备屏幕显示圆角（iPhone 14/15 Pro ≈55，标准机型 ≈47.5，老机型 ≈39）
-    /// 注意：_displayCornerRadius 返回 CGFloat 基本类型，不能用 performSelector（基本类型
-    /// 返回值会被当成对象指针 → 野指针崩溃）；必须走 KVC，装箱后取值，responds 先行探测
+    /// 设备屏幕显示圆角（iPhone 15/16 Pro ≈55，标准机型 ≈47，X/mini ≈39）
+    /// 三级兜底：① KVC 私有键（部分系统仍可用）② 机型标识映射表（iOS 27 已移除私有键时的主通道）
+    /// ③ 按屏幕宽度启发式；SE/Home 键机型无圆角返回 0
     var displayCornerRadius: CGFloat {
-        let sel = NSSelectorFromString("_displayCornerRadius")
-        guard responds(to: sel) else { return 0 }
         if let n = (try? value(forKey: "_displayCornerRadius")) as? CGFloat, n > 0 { return n }
+        var sysinfo = utsname()
+        uname(&sysinfo)
+        let machine = withUnsafeBytes(of: &sysinfo.machine) { raw in
+            String(cString: raw.baseAddress!.assumingMemoryBound(to: CChar.self))
+        }
+        let table: [String: CGFloat] = [
+            // X / XS / 11 Pro / 12 mini / 13 mini
+            "iPhone10,3": 39, "iPhone10,6": 39, "iPhone11,2": 39, "iPhone12,3": 39,
+            "iPhone13,1": 39, "iPhone14,4": 39,
+            // XR / XS Max / 11 / 11 Pro Max
+            "iPhone11,4": 41.5, "iPhone11,6": 41.5, "iPhone11,8": 41.5,
+            "iPhone12,1": 41.5, "iPhone12,5": 41.5,
+            // 12 / 12 Pro / 13 / 13 Pro / 14
+            "iPhone13,2": 47, "iPhone13,3": 47, "iPhone14,5": 47,
+            "iPhone14,7": 47,
+            // Pro Max / Plus 系
+            "iPhone13,4": 48.5, "iPhone14,2": 48.5, "iPhone14,8": 48.5, "iPhone15,5": 55,
+            // 14 Pro / 15 / 15 Pro / 16 / 17 全系
+            "iPhone15,2": 55, "iPhone15,3": 55, "iPhone15,4": 55,
+            "iPhone16,1": 55, "iPhone16,2": 55,
+            "iPhone17,1": 55, "iPhone17,2": 55, "iPhone17,3": 55, "iPhone17,4": 55,
+            "iPhone17,5": 55,
+        ]
+        if let r = table[machine] { return r }
+        // 未知新机型：按逻辑宽度启发式（>=400pt 全新大屏 55；390~399 标准 47；375~389 老款 39）
+        let w = UIScreen.main.bounds.width
+        if w >= 400 { return 55 }
+        if w >= 390 { return 47 }
+        if w >= 375 { return 39 }
         return 0
     }
 }
@@ -1785,21 +1812,17 @@ struct ReplayPlayer: View {
                 }
                 controlBar
                     .padding(.horizontal, 14).padding(.vertical, 12)
-                    .glassEffect(.regular.interactive(), in: UnevenRoundedRectangle(
-                        topLeadingRadius: 22,
-                        bottomLeadingRadius: bottomGlassRadius,
-                        bottomTrailingRadius: bottomGlassRadius,
-                        topTrailingRadius: 22,
-                        style: .continuous))
+                    .glassEffect(.regular.interactive(), in: RoundedRectangle(cornerRadius: panelGlassRadius, style: .continuous))
             }
         }
     }
 
-    /// 主控条底部圆角：面板四周等距内缩 10pt，圆角 = 屏幕物理圆角 − 10，
-    /// 两弧圆心重合（同心圆弧），视觉上与屏幕圆角平行贴合；读不到私有值时回退 42
-    private var bottomGlassRadius: CGFloat {
+    /// 面板圆角：四周统一 = 屏幕物理圆角 − 10（四周等距内缩 10pt 时两弧圆心重合），
+    /// iOS 27 悬浮面板规范形态——四角同径大圆角，不再是顶小底大的鼓形；
+    /// 读不到屏幕圆角（SE/Home 键机型）时回退 26
+    private var panelGlassRadius: CGFloat {
         let screenR = UIScreen.main.displayCornerRadius
-        return screenR > 0 ? max(14, screenR - 10) : 42
+        return screenR > 0 ? max(20, screenR - 10) : 26
     }
 
     // ── 主控条：大圆播放钮 + 动画钮 + 可拖进度条 + 百分比 + 展开钮 ──
