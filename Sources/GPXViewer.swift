@@ -16,9 +16,13 @@ enum GPXDir {
     }
 }
 
+@MainActor
 final class GPXLibrary: ObservableObject {
     @Published var files: [URL] = []
     @Published var importedNotice: String?
+
+    /// 允许在 View 的 @StateObject 默认初始化器（nonisolated 上下文）里构造
+    nonisolated init() {}
 
     func refresh() {
         GPXDir.ensure()
@@ -37,9 +41,24 @@ private extension URL {
     var contentModDate: Date? {
         (try? resourceValues(forKeys: [.contentModificationDateKey]))?.contentModificationDate
     }
+    /// 剥离类别前缀（如「[导航] 」），返回纯轨迹名；无前缀原样返回
+    var strippedName: String {
+        let name = deletingPathExtension().lastPathComponent
+        if name.hasPrefix("["), let r = name.firstIndex(of: "]") {
+            let rest = String(name[name.index(after: r)...]).trimmingCharacters(in: .whitespaces)
+            if !rest.isEmpty { return rest }
+        }
+        return name
+    }
+    /// 类别前缀内容（导航/巡航/其他），无前缀返回 nil
+    var categoryTag: String? {
+        let name = deletingPathExtension().lastPathComponent
+        guard name.hasPrefix("["), let r = name.firstIndex(of: "]") else { return nil }
+        return String(name[name.index(after: name.startIndex)..<r])
+    }
     /// 从文件名解析轨迹记录时间（兼容 707 拆分版与 DETAILED 版），解析不到返回 distantPast
     var trackDate: Date {
-        let name = deletingPathExtension().lastPathComponent
+        let name = deletingPathExtension().lastPathComponent.strippedName
         let df = DateFormatter()
         df.locale = Locale(identifier: "en_US_POSIX")
         // 707 拆分版：2021-11-17 05_54 起点 → 终点
@@ -57,7 +76,7 @@ private extension URL {
     }
     /// 拆出起点/终点地名，兼容 707 版「yyyy-MM-dd HH_mm 起点 → 终点」与 DETAILED 版「DETAILED_日期_起点_to_终点」
     var routeEndpoints: (from: String, to: String) {
-        let name = deletingPathExtension().lastPathComponent
+        let name = deletingPathExtension().lastPathComponent.strippedName
         // 707 版：前 16 字符是日期时间，第 17 位是空格，其后到箭头为起点
         if name.count > 17 {
             let head = String(name.prefix(16))
@@ -104,18 +123,28 @@ struct GPXListView: View {
         Group {
             if lib.files.isEmpty {
                 VStack(spacing: 12) {
-                    Image(systemName: "map").font(.system(size: 44)).foregroundColor(.secondary)
-                    Text("还没有轨迹文件").font(.footnote).foregroundColor(.secondary)
+                    Image(systemName: "map").font(.system(size: 44)).foregroundStyle(.secondary)
+                    Text("还没有轨迹文件").font(.footnote).foregroundStyle(.secondary)
                     Text("把 GPX 拷进「文件」App → 我的位置 → 轨迹回放 → GPX，\n或点右上角 + 从文件里选").font(.caption2)
-                        .foregroundColor(.secondary).multilineTextAlignment(.center)
+                        .foregroundStyle(.secondary).multilineTextAlignment(.center)
                 }
             } else {
                 List(lib.files, id: \.self) { f in
                     Button { viewing = f } label: {
                         HStack(alignment: .top, spacing: 8) {
                             Image(systemName: "point.topleft.down.curvedto.point.bottomright.up")
-                                .foregroundColor(.blue).padding(.top, 2)
+                                .foregroundStyle(.blue).padding(.top, 2)
                             VStack(alignment: .leading, spacing: 4) {
+                                if let cat = f.categoryTag {
+                                    Text(cat)
+                                        .font(.system(.caption2, design: .rounded)).bold()
+                                        .foregroundStyle(.white)
+                                        .padding(.horizontal, 6).padding(.vertical, 1.5)
+                                        .background(cat == "导航" ? Color.blue
+                                                  : cat == "巡航" ? Color.orange
+                                                  : Color(.systemGray))
+                                        .clipShape(RoundedRectangle(cornerRadius: 4))
+                                }
                                 let ep = f.routeEndpoints
                                 if ep.to.isEmpty {
                                     Text(ep.from)
@@ -123,24 +152,24 @@ struct GPXListView: View {
                                 } else {
                                     HStack(alignment: .firstTextBaseline, spacing: 6) {
                                         Image(systemName: "circle.fill")
-                                            .font(.caption2).foregroundColor(.green)
+                                            .font(.caption2).foregroundStyle(.green)
                                             .frame(width: 14, alignment: .center)
                                         Text(ep.from)
-                                            .font(.subheadline).lineLimit(2).foregroundColor(.primary)
+                                            .font(.subheadline).lineLimit(2).foregroundStyle(.primary)
                                     }
                                     HStack(alignment: .firstTextBaseline, spacing: 6) {
                                         Image(systemName: "mappin.circle.fill")
-                                            .font(.caption2).foregroundColor(.red)
+                                            .font(.caption2).foregroundStyle(.red)
                                             .frame(width: 14, alignment: .center)
                                         Text(ep.to)
-                                            .font(.subheadline).lineLimit(2).foregroundColor(.primary)
+                                            .font(.subheadline).lineLimit(2).foregroundStyle(.primary)
                                     }
                                 }
                                 Text("\(fmtDate(f)) · \(fmtSize(f))")
-                                    .font(.caption2).foregroundColor(.secondary)
+                                    .font(.caption2).foregroundStyle(.secondary)
                             }
                             Spacer()
-                            Image(systemName: "play.circle").foregroundColor(.blue).padding(.top, 2)
+                            Image(systemName: "play.circle").foregroundStyle(.blue).padding(.top, 2)
                         }
                         .padding(.vertical, 2)
                     }
@@ -149,10 +178,10 @@ struct GPXListView: View {
         }
         .navigationTitle("轨迹回放")
         .toolbar {
-            ToolbarItem(placement: .navigationBarLeading) {
+            ToolbarItem(placement: .topBarLeading) {
                 Button { showSettings = true } label: { Image(systemName: "gearshape") }
             }
-            ToolbarItem(placement: .navigationBarTrailing) {
+            ToolbarItem(placement: .topBarTrailing) {
                 Button { showImporter = true } label: { Image(systemName: "folder.badge.plus") }
             }
         }
@@ -165,7 +194,7 @@ struct GPXListView: View {
         }
         .sheet(isPresented: $showSettings) { SettingsView() }
         .sheet(item: $viewing) { url in
-            NavigationView { GPXPlayerView(url: url) }
+            NavigationStack { GPXPlayerView(url: url) }
         }
     }
 
@@ -227,7 +256,7 @@ struct GPXPlayerView: View {
             if loading {
                 VStack(spacing: 10) {
                     ProgressView()
-                    Text("解析中…").font(.footnote).foregroundColor(.secondary)
+                    Text("解析中…").font(.footnote).foregroundStyle(.secondary)
                 }.frame(maxWidth: .infinity, maxHeight: .infinity)
             } else if let t = selected {
                 ReplayPlayer(track: t).ignoresSafeArea(edges: .bottom).id(t.name + "#\(t.points.count)")
@@ -235,40 +264,40 @@ struct GPXPlayerView: View {
                 ReplayPlayer(track: tracks[0]).ignoresSafeArea(edges: .bottom).id(tracks[0].name)
             } else if tracks.isEmpty {
                 VStack(spacing: 8) {
-                    Image(systemName: "exclamationmark.triangle").font(.system(size: 40)).foregroundColor(.orange)
+                    Image(systemName: "exclamationmark.triangle").font(.system(size: 40)).foregroundStyle(.orange)
                     Text("解析失败：无法识别的轨迹格式").font(.footnote)
                     Text(diag).font(.system(.caption2, design: .monospaced))
-                        .foregroundColor(.secondary).multilineTextAlignment(.center)
+                        .foregroundStyle(.secondary).multilineTextAlignment(.center)
                         .padding(.horizontal, 16)
                 }
             } else {
                 // 多轨迹选择列表
                 VStack(spacing: 0) {
                     HStack {
-                        Image(systemName: "magnifyingglass").foregroundColor(.secondary)
+                        Image(systemName: "magnifyingglass").foregroundStyle(.secondary)
                         TextField("搜索：日期 / 地名", text: $query)
                             .textFieldStyle(.plain)
                         if !query.isEmpty {
-                            Button { query = "" } label: { Image(systemName: "xmark.circle.fill").foregroundColor(.secondary) }
+                            Button { query = "" } label: { Image(systemName: "xmark.circle.fill").foregroundStyle(.secondary) }
                         }
                     }
                     .padding(10)
                     .background(Color(.systemGray6))
-                    .cornerRadius(10)
+                    .clipShape(RoundedRectangle(cornerRadius: 10))
                     .padding(.horizontal, 12)
                     .padding(.top, 8)
-                    Text(diag).font(.caption2).foregroundColor(.secondary).padding(.top, 6)
+                    Text(diag).font(.caption2).foregroundStyle(.secondary).padding(.top, 6)
                     List(filtered, id: \.name) { t in
                         Button { selected = t } label: {
                             HStack {
-                                Image(systemName: "route").foregroundColor(.blue)
+                                Image(systemName: "route").foregroundStyle(.blue)
                                 VStack(alignment: .leading, spacing: 2) {
                                     Text(t.name).font(.subheadline).lineLimit(2)
                                     Text("\(t.points.count) 点 · \(String(format: "%.1f", t.distance/1000)) km")
-                                        .font(.caption2).foregroundColor(.secondary)
+                                        .font(.caption2).foregroundStyle(.secondary)
                                 }
                                 Spacer()
-                                Image(systemName: "play.circle").foregroundColor(.blue)
+                                Image(systemName: "play.circle").foregroundStyle(.blue)
                             }
                         }
                     }
@@ -279,30 +308,30 @@ struct GPXPlayerView: View {
         .navigationTitle(selected?.name ?? (tracks.count > 1 ? "共 \(tracks.count) 条轨迹" : (tracks.first?.name ?? "轨迹")))
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
-            ToolbarItem(placement: .navigationBarLeading) {
+            ToolbarItem(placement: .topBarLeading) {
                 if selected != nil {
                     Button("返回列表") { selected = nil }
                 } else {
                     Button("关闭") { dismiss() }
                 }
             }
-            ToolbarItem(placement: .navigationBarTrailing) {
+            ToolbarItem(placement: .topBarTrailing) {
                 if let t = selected {
                     Text("\(t.points.count) 点 · \(String(format: "%.1f", t.distance/1000)) km")
-                        .font(.caption2).foregroundColor(.secondary)
+                        .font(.caption2).foregroundStyle(.secondary)
                 }
             }
         }
-        .onAppear {
+        .task {
             let u = url
-            Task.detached(priority: .userInitiated) {
-                let r = GPXImporter.parseAll(url: u)
-                await MainActor.run {
-                    tracks = r.tracks
-                    diag = r.diagnostic
-                    loading = false
-                }
-            }
+            // 解析在 detached 线程做；闭包只捕获 Sendable 的 URL，
+            // 回传的元组元素（[GPXTrack]/String）均已 Sendable，@State 赋值留在继承的 MainActor 上下文。
+            let r = await Task.detached(priority: .userInitiated) {
+                GPXImporter.parseAll(url: u)
+            }.value
+            tracks = r.tracks
+            diag = r.diagnostic
+            loading = false
         }
     }
 }
@@ -317,7 +346,7 @@ struct ReplayStyle {
     let id: String
     let label: String
     let dark: Bool
-    let mapType: MKMapType
+    let isHybrid: Bool           // true=卫星影像(.hybrid)，false=标准地图(.standard)
     let accent: UIColor          // 轨迹主色 / HUD 强调色
     let halo: UIColor            // 轨迹光晕色
     let ghostColor: String       // 未走底线色
@@ -328,11 +357,11 @@ struct ReplayStyle {
 enum ReplayStyles {
     // 标准 / 卫星两种底图共用同一套轨迹画法与配色（蓝主色 + 浅蓝光晕），观感完全一致
     static let all: [ReplayStyle] = [
-        ReplayStyle(id: "standard", label: "标准地图", dark: false, mapType: .standard,
+        ReplayStyle(id: "standard", label: "标准地图", dark: false, isHybrid: false,
             accent: UIColor(red: 22/255, green: 119/255, blue: 255/255, alpha: 1),
             halo: UIColor(red: 79/255, green: 168/255, blue: 255/255, alpha: 1),
             ghostColor: "#1a5fb8"),
-        ReplayStyle(id: "hybrid", label: "卫星影像", dark: true, mapType: .hybrid,
+        ReplayStyle(id: "hybrid", label: "卫星影像", dark: true, isHybrid: true,
             accent: UIColor(red: 22/255, green: 119/255, blue: 255/255, alpha: 1),
             halo: UIColor(red: 79/255, green: 168/255, blue: 255/255, alpha: 1),
             ghostColor: "#1a5fb8"),
@@ -341,6 +370,55 @@ enum ReplayStyles {
     static func theme(_ id: String) -> ReplayStyle {
         all.first { $0.id == id } ?? all[0]
     }
+
+    /// iOS 16+ 新版底图配置（替代已废弃的 mapType/showsBuildings）。
+    /// visiblePOI：要显示的兴趣点类别 id 集合；只显示集合内的，其余全部隐藏。
+    static func configuration(for style: ReplayStyle, visiblePOI: Set<String>) -> MKMapConfiguration {
+        let shown = POICatalog.all.filter { visiblePOI.contains($0.id) }.map { $0.category }
+        let filter = shown.isEmpty ? MKPointOfInterestFilter.excludingAll
+                                   : MKPointOfInterestFilter(including: shown)
+        if style.isHybrid {
+            let c = MKHybridMapConfiguration()
+            c.pointOfInterestFilter = filter
+            return c
+        } else {
+            let c = MKStandardMapConfiguration()
+            c.pointOfInterestFilter = filter
+            c.emphasisStyle = .default
+            return c
+        }
+    }
+}
+
+/// 可逐类显隐的兴趣点清单（MapKit 唯一开放的要素级过滤；道路/铁路/建筑无此能力）
+struct POIItem: Identifiable {
+    let id: String
+    let label: String
+    let category: MKPointOfInterestCategory
+}
+enum POICatalog {
+    static let all: [POIItem] = [
+        POIItem(id: "restaurant", label: "餐饮", category: .restaurant),
+        POIItem(id: "cafe",       label: "咖啡", category: .cafe),
+        POIItem(id: "bakery",     label: "烘焙", category: .bakery),
+        POIItem(id: "foodMarket", label: "超市", category: .foodMarket),
+        POIItem(id: "gasStation", label: "加油", category: .gasStation),
+        POIItem(id: "parking",    label: "停车", category: .parking),
+        POIItem(id: "hotel",      label: "酒店", category: .hotel),
+        POIItem(id: "hospital",   label: "医院", category: .hospital),
+        POIItem(id: "pharmacy",   label: "药店", category: .pharmacy),
+        POIItem(id: "atm",        label: "银行/ATM", category: .atm),
+        POIItem(id: "bank",       label: "银行", category: .bank),
+        POIItem(id: "school",     label: "学校", category: .school),
+        POIItem(id: "park",       label: "公园", category: .park),
+        POIItem(id: "museum",     label: "博物馆", category: .museum),
+        POIItem(id: "cinema",     label: "影院", category: .cinema),
+        POIItem(id: "store",      label: "商店", category: .store),
+        POIItem(id: "postOffice", label: "邮局", category: .postOffice),
+        POIItem(id: "restroom",   label: "公厕", category: .restroom),
+    ]
+    /// 默认显示：驾驶实用类，其余隐藏 → 画面干净
+    static let defaultVisible: Set<String> = ["gasStation", "parking", "hospital", "pharmacy", "atm", "restroom"]
 }
 
 extension UIColor {
@@ -362,8 +440,9 @@ private let kOrange = UIColor(red: 1, green: 125/255, blue: 26/255, alpha: 1)
 
 /// 携带全部绘制状态；引擎每帧更新字段后触发 renderer 重绘
 final class TraceOverlay: NSObject, MKOverlay {
-    var segmentsFull: [[CLLocationCoordinate2D]] = []   // 未走幽灵线（按跳点分段）
+    var segmentsFull: [[CLLocationCoordinate2D]] = []   // 未走幽灵线（按跳点分段，建一次后不变）
     var segmentsDone: [[CLLocationCoordinate2D]] = []   // 已走线（含车头补点）
+    var doneVersion = 0                                 // 已走线版本号，renderer 据此缓存 CGPath
     var flowSegs: [[CLLocationCoordinate2D]] = []       // 流光段（空 = 隐藏）
     var pulsePhase: Double = -1                         // <0 隐藏，否则双圈呼吸相位
     var carCoord = CLLocationCoordinate2D()
@@ -396,6 +475,10 @@ final class TraceOverlay: NSObject, MKOverlay {
 /// 坐标系：context 单位 = map point，屏幕像素宽度 = 期望pt / zoomScale
 final class TraceRenderer: MKOverlayPathRenderer {
     private let ov: TraceOverlay
+    // 坐标只转换一次：MKMapPoint 缓存，避免每次 draw 重复把上千 CLLocationCoordinate2D 转换
+    private var fullMapPts: [[MKMapPoint]] = []
+    private var doneMapPts: [[MKMapPoint]] = []
+    private var cachedDoneVersion = -1
 
     init(overlay: TraceOverlay) {
         self.ov = overlay
@@ -406,12 +489,12 @@ final class TraceRenderer: MKOverlayPathRenderer {
         point(for: MKMapPoint(c))
     }
 
-    private func path(of segs: [[CLLocationCoordinate2D]]) -> CGMutablePath {
+    private func path(ofPoints segs: [[MKMapPoint]]) -> CGMutablePath {
         let p = CGMutablePath()
         for seg in segs {
             guard seg.count >= 2 else { continue }
-            p.move(to: pt(seg[0]))
-            p.addLines(between: seg.dropFirst().map { pt($0) })
+            p.move(to: point(for: seg[0]))
+            p.addLines(between: seg.dropFirst().map { point(for: $0) })
         }
         return p
     }
@@ -422,16 +505,21 @@ final class TraceRenderer: MKOverlayPathRenderer {
         context.setLineCap(.round)
         context.setLineJoin(.round)
 
-        // ── 幽灵全程线 ──
-        if !ov.segmentsFull.isEmpty {
-            context.addPath(path(of: ov.segmentsFull))
+        // ── 幽灵全程线（MKMapPoint 只转换一次，屏幕坐标必须每次 draw 重算：相机会转/缩放）──
+        if fullMapPts.isEmpty { fullMapPts = ov.segmentsFull.map { $0.map(MKMapPoint.init) } }
+        if !fullMapPts.isEmpty {
+            context.addPath(path(ofPoints: fullMapPts))
             context.setStrokeColor(st.ghost.withAlphaComponent(0.5).cgColor)
             context.setLineWidth(3 / zs)
             context.strokePath()
         }
         // ── 已走线：光晕描边 + 芯线（标准/卫星统一画法）──
         if !ov.segmentsDone.isEmpty {
-            let p = path(of: ov.segmentsDone)
+            if cachedDoneVersion != ov.doneVersion {
+                doneMapPts = ov.segmentsDone.map { $0.map(MKMapPoint.init) }
+                cachedDoneVersion = ov.doneVersion
+            }
+            let p = path(ofPoints: doneMapPts)
             context.addPath(p)
             context.setStrokeColor(st.halo.withAlphaComponent(0.45).cgColor)
             context.setLineWidth(9 / zs)
@@ -443,7 +531,7 @@ final class TraceRenderer: MKOverlayPathRenderer {
         }
         // ── 流光（沿已走路线滑动的一段亮线，带光晕）──
         if !ov.flowSegs.isEmpty {
-            let fp = path(of: ov.flowSegs)
+            let fp = path(ofPoints: ov.flowSegs.map { $0.map(MKMapPoint.init) })
             context.addPath(fp)
             context.setStrokeColor(st.accent.withAlphaComponent(0.35).cgColor)
             context.setLineWidth(7 / zs)
@@ -486,16 +574,23 @@ final class TraceRenderer: MKOverlayPathRenderer {
 /// - 动画：CADisplayLink 逐帧，发光轨迹按里程平滑生长 + 车头插值滑行
 /// - 播放：Timer 按真实时间轴逐点步进（x1/x2/x4/x8）
 /// - 轨迹层：TraceOverlay + TraceRenderer（幽灵线 → 光晕/芯线 → 流光 → 波纹 → 车头圆标）
+@MainActor
 final class ReplayEngine: NSObject, ObservableObject, MKMapViewDelegate {
     @Published var info = ""
     @Published var playing = false
     @Published var animating = false
-    @Published var mult = 1
+    @Published var mult: Double = 1.0              // 动画/播放倍速（滑块 0.25~4x，实时生效）
     @Published var animDur = 20
     @Published var styleName = "standard"
     @Published var followSystem = true
+    @Published var animPaused = false              // 动画是否处于暂停态（主播放键控制）
     @Published var curSpeedKmh: Int = -1            // 实时车速（km/h），-1 = 无数据
+    @Published var visiblePOI: Set<String> = POICatalog.defaultVisible  // 显示的兴趣点类别
+    @Published var showPOIPanel = false             // 要素面板展开态
     private var systemIsDark = false
+
+    /// @StateObject 默认初始化发生在 nonisolated 的 View 构造上下文
+    nonisolated override init() { super.init() }
 
     private struct P {
         let coord: CLLocationCoordinate2D
@@ -533,7 +628,12 @@ final class ReplayEngine: NSObject, ObservableObject, MKMapViewDelegate {
     private var doneIdx = 0
     private var timer: Timer?
     private var displayLink: CADisplayLink?
-    private var animT0: CFTimeInterval = 0
+    private var animElapsed: CFTimeInterval = 0    // 动画已播放时长（按倍速累加，暂停不增长）
+    private var lastFrameTime: CFTimeInterval = 0  // 上一帧真实时刻，逐帧增量推进
+    private var camTargetHeading: Double = 0       // 相机朝向平滑状态（转弯不瞬转）
+    private var camCenter: MKMapPoint = .zero      // 相机中心平滑跟随状态（倍速快时限速，底图跟得上）
+    private var camCenterInit = false              // 相机中心是否已初始化（首帧/重启直接对齐车头）
+    private var lastCamStamp: CFTimeInterval = 0   // 相机上次写入时刻（限频 20Hz）
     private lazy var timeFmt: DateFormatter = {
         let f = DateFormatter(); f.dateFormat = "HH:mm:ss"; return f
     }()
@@ -543,8 +643,7 @@ final class ReplayEngine: NSObject, ObservableObject, MKMapViewDelegate {
         map.delegate = self
         map.isPitchEnabled = true
         map.isRotateEnabled = true
-        map.showsBuildings = true
-        map.mapType = ReplayStyles.theme(styleName).mapType
+        map.preferredConfiguration = ReplayStyles.configuration(for: ReplayStyles.theme(styleName), visiblePOI: visiblePOI)
 
         // MapKit 国内底图 GCJ02 对齐显示，轨迹坐标直画 → 与底图贴合
         pts = track.points.map {
@@ -601,6 +700,7 @@ final class ReplayEngine: NSObject, ObservableObject, MKMapViewDelegate {
         guard let map = map else { return }
         if let old = overlay { map.removeOverlay(old) }
         let ov = TraceOverlay(style: ReplayStyles.theme(styleName), coords: pts.map { $0.coord })
+        ov.segmentsFull = pts.count > 1 ? segmentCoords(upTo: pts.count - 1, appendCar: false) : []
         ov.carCoord = lastCarCoord
         overlay = ov
         map.addOverlay(ov, level: .aboveLabels)
@@ -636,10 +736,11 @@ final class ReplayEngine: NSObject, ObservableObject, MKMapViewDelegate {
     private func scheduleInitialFit() {
         guard !didInitialFit else { return }
         didInitialFit = true
-        DispatchQueue.main.async { [weak self] in
+        Task { @MainActor [weak self] in
             guard let self = self, let map = self.map else { return }
             if map.bounds.width < 1 || map.bounds.height < 1 {
-                DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) { [weak self] in self?.fitAll() }
+                try? await Task.sleep(nanoseconds: 200_000_000)
+                self.fitAll()
             } else {
                 self.fitAll()
             }
@@ -682,8 +783,9 @@ final class ReplayEngine: NSObject, ObservableObject, MKMapViewDelegate {
     /// 把当前全部绘制状态写进覆盖层并重绘（只重绘可视区域，动画帧不整屏刷）
     private func pushOverlay() {
         guard let ov = overlay else { return }
-        ov.segmentsFull = pts.count > 1 ? segmentCoords(upTo: pts.count - 1, appendCar: false) : []
+        // 全程线只在 attach 时构造一次：转弯卡顿主因就是这里每帧重建全程 4510 点坐标数组
         ov.segmentsDone = (doneIdx >= 1 && pts.count > 1) ? segmentCoords(upTo: doneIdx, appendCar: true) : []
+        ov.doneVersion += 1
         ov.carCoord = lastCarCoord
         ov.carHeading = lastHeading
         ov.mapHeading = map?.camera.heading ?? 0
@@ -950,6 +1052,22 @@ final class ReplayEngine: NSObject, ObservableObject, MKMapViewDelegate {
     func togglePlay() {
         playing ? pause() : play()
     }
+    /// 主播放键统一入口：动画中 → 暂停/继续动画（不重置进度）；否则 → 普通时间轴播放/暂停
+    func togglePrimary() {
+        if animating { toggleAnimPause() } else { togglePlay() }
+    }
+    private func toggleAnimPause() {
+        if animPaused {
+            animPaused = false
+            lastFrameTime = CACurrentMediaTime()
+            displayLink?.invalidate()
+            displayLink = CADisplayLink(target: self, selector: #selector(animFrame))
+            displayLink?.add(to: .main, forMode: .common)
+        } else {
+            animPaused = true
+            displayLink?.invalidate(); displayLink = nil
+        }
+    }
     private func play() {
         if animating { stopAnim(); resetAll() }
         // 静态全程态（刚进入、idx 仍在起点但 doneIdx 为全程）从头播放前先归零，避免闪跳
@@ -972,8 +1090,9 @@ final class ReplayEngine: NSObject, ObservableObject, MKMapViewDelegate {
     private func schedule() {
         timer?.invalidate()
         guard playing, idx < pts.count else { return }
-        timer = Timer.scheduledTimer(withTimeInterval: segMs(idx) / 1000 / Double(mult), repeats: false) {
-            [weak self] _ in self?.step()
+        timer = Timer.scheduledTimer(withTimeInterval: segMs(idx) / 1000 / mult, repeats: false) {
+            [weak self] _ in
+            Task { @MainActor in self?.step() }   // Timer 回调非隔离，显式切回 MainActor
         }
     }
     private func step() {
@@ -996,9 +1115,9 @@ final class ReplayEngine: NSObject, ObservableObject, MKMapViewDelegate {
         playInfo()
         schedule()
     }
-    func setMult(_ x: Int) {
+    func setMult(_ x: Double) {
         mult = x
-        if playing { schedule() }
+        if playing { schedule() }       // 普通播放重排下一步；动画逐帧读 mult，零重启
     }
 
     // MARK: 动画（发光线平滑生长）
@@ -1009,7 +1128,12 @@ final class ReplayEngine: NSObject, ObservableObject, MKMapViewDelegate {
         pause()
         resetAll()
         animating = true
-        animT0 = 0
+        animPaused = false
+        animElapsed = 0
+        lastFrameTime = CACurrentMediaTime()
+        camTargetHeading = baseBearing
+        camCenterInit = false
+        lastCamStamp = 0
         didFitBack = false
         displayLink?.invalidate()
         displayLink = CADisplayLink(target: self, selector: #selector(animFrame))
@@ -1017,6 +1141,8 @@ final class ReplayEngine: NSObject, ObservableObject, MKMapViewDelegate {
     }
     func stopAnim() {
         animating = false
+        animPaused = false
+        animElapsed = 0
         displayLink?.invalidate(); displayLink = nil
     }
     func setDur(_ d: Int) {
@@ -1026,25 +1152,48 @@ final class ReplayEngine: NSObject, ObservableObject, MKMapViewDelegate {
     func setStyle(_ name: String) {
         guard name != styleName else { return }
         styleName = name
-        map?.mapType = ReplayStyles.theme(name).mapType
+        map?.preferredConfiguration = ReplayStyles.configuration(for: ReplayStyles.theme(name), visiblePOI: visiblePOI)
         overlay?.style = ReplayStyles.theme(name)
         renderer?.setNeedsDisplay()
     }
-    /// 系统深浅模式变化：跟随开启时切到对应默认主题（浅色清新日间 / 深色暗夜青）
+    /// 切换某类兴趣点显隐（选中=显示，取消=隐藏），实时重建底图配置
+    func togglePOI(_ id: String) {
+        if visiblePOI.contains(id) { visiblePOI.remove(id) } else { visiblePOI.insert(id) }
+        applyPOIFilter()
+    }
+    func setAllPOI(_ on: Bool) {
+        visiblePOI = on ? Set(POICatalog.all.map { $0.id }) : []
+        applyPOIFilter()
+    }
+    private func applyPOIFilter() {
+        map?.preferredConfiguration = ReplayStyles.configuration(for: ReplayStyles.theme(styleName), visiblePOI: visiblePOI)
+    }
+    /// 用户手动选风格：深浅模式统一生效，并关闭"跟随系统"防止深浅切换时被覆盖
+    func selectStyle(_ name: String) {
+        followSystem = false
+        setStyle(name)
+    }
+    /// 系统深浅模式变化：跟随开启时两种模式都回到标准地图
     func applySystemMode(_ dark: Bool) {
         systemIsDark = dark
         guard followSystem else { return }
-        setStyle(dark ? "hybrid" : "standard")
+        setStyle("standard")
     }
-    /// 开关"跟随系统"，打开时立即应用当前系统模式
+    /// 开关"跟随系统"，打开时统一回标准地图（深浅一致）
     func setFollowSystem(_ on: Bool) {
         followSystem = on
-        if on { setStyle(systemIsDark ? "hybrid" : "standard") }
+        if on { setStyle("standard") }
     }
     @objc private func animFrame() {
         guard animating, !pts.isEmpty else { return }
-        if animT0 == 0 { animT0 = CACurrentMediaTime() }
-        let t = CACurrentMediaTime() - animT0
+        // 逐帧增量时钟：倍速直接乘进时间增量，滑块随时拖动即时生效、不重启动画；
+        // 暂停只停 displayLink，animElapsed 保持 → 继续时从原进度接着走
+        let now = CACurrentMediaTime()
+        if lastFrameTime == 0 { lastFrameTime = now }
+        let dt = min(max(now - lastFrameTime, 0), 0.05)   // 单帧上限 50ms（切后台回来不跳帧）
+        animElapsed += dt * mult
+        lastFrameTime = now
+        let t = animElapsed
         let dur = Double(animDur)
 
         // ── 三段式时间轴 ──
@@ -1079,24 +1228,58 @@ final class ReplayEngine: NSObject, ObservableObject, MKMapViewDelegate {
         if let map = map {
             let introK = easeOutCubic(min(t/introEnd, 1))             // 0→1 俯冲进入
             let pullK = easeInOutCubic(min(max((t-pullStart)/(pullEnd-pullStart),0),1)) // 0→1 拉高
-            let camHeading = lastHeading
-            let followBearing = baseBearing + wrap180(camHeading - baseBearing) * 0.75
+            // 高速系数：倍速 2x 以内不补偿；4x 时为 1，用于视野/前视/平滑的强度调节
+            let speedK = min(max((mult - 2) / 2, 0), 1)
+
+            // ① bearing 平滑：时间常数随倍速放大（0.35s → 最多 0.70s），转弯不瞬转、少触发整图重投影
+            let carHdg = lastHeading
+            let bearingTau = 0.35 * (1 + speedK)
+            let alpha = min(1, dt / bearingTau)
+            camTargetHeading = camTargetHeading + wrap180(carHdg - camTargetHeading) * alpha
+            let followBearing = baseBearing + wrap180(camTargetHeading - baseBearing) * 0.75
             let cruiseBearing = baseBearing - 35 + wrap180(followBearing - (baseBearing-35)) * introK
             let bearing = cruiseBearing + wrap180(baseBearing - cruiseBearing) * pullK
             let cruisePitch = 35.0
             let pitch = (18 + (cruisePitch-18)*introK) + (30-cruisePitch)*pullK
-            // 可视宽度巡航拉远：fit×4 ≈ zoom-2；封顶 zoom15 等效宽度，短轨迹不贴脸
+
+            // ② 高速拉高视野：单屏覆盖更多已缓存区域，降低新瓦片进入频率（4x 时 ×1.30）
             let worldW = MKMapRect.world.size.width
-            let cruiseW = min(fitSpanW * 4, worldW / 32768.0)      // 2^15 = 32768
+            let cruiseW = min(fitSpanW * 4 * (1 + speedK * 0.30), worldW / 32768.0)  // 2^15 = 32768 封顶
             let visW = cruiseW + (fitSpanW - cruiseW) * pullK
             let dist = fitAlt * visW / max(fitSpanW, 1e-9)
-            // look-ahead：镜头中心沿车头行进方向前移（等价 MapLibre 公式 70m × 2^(15-zoom)）
+
+            // ③ 前视随倍速放大（4x 时 ×2.2）：相机中心限速跟随的滞后由前视补偿，车头不跑出视野
             let zoomEquiv = log2(worldW / max(visW, 1e-9))
-            let lookAhead = 70.0 * pow(2, 15.0 - zoomEquiv)
-            let ahead = coordAhead(coord, bearingDeg: camHeading, meters: lookAhead)
-            let cam = MKMapCamera(lookingAtCenter: ahead, fromDistance: dist,
+            let lookAhead = 70.0 * pow(2, 15.0 - zoomEquiv) * (1 + speedK * 1.2)
+            let target = MKMapPoint(coordAhead(coord, bearingDeg: camTargetHeading, meters: lookAhead))
+
+            // ④ 相机中心平滑跟随 + 每帧位移硬上限：倍速再快，地图平移速率也被限住，底图加载跟得上
+            //   一阶跟随时间常数 0.30s → 稳态滞后 ≈ 车速×0.30，由 ③ 的前视补偿抵消
+            //   硬上限 = 可视宽度 25%：正常推进远达不到，仅防切后台/异常跳变导致的整屏重投影
+            if !camCenterInit {
+                camCenter = target
+                camCenterInit = true
+            } else {
+                let a = min(1, dt / 0.30)
+                var nx = camCenter.x + (target.x - camCenter.x) * a
+                var ny = camCenter.y + (target.y - camCenter.y) * a
+                let dx = nx - camCenter.x, dy = ny - camCenter.y
+                let step = hypot(dx, dy)
+                let maxStep = visW * 0.25
+                if step > maxStep {
+                    nx = camCenter.x + dx / step * maxStep
+                    ny = camCenter.y + dy / step * maxStep
+                }
+                camCenter = MKMapPoint(x: nx, y: ny)
+            }
+            let cam = MKMapCamera(lookingAtCenter: CLLocationCoordinate2D(camCenter), fromDistance: dist,
                                   pitch: CGFloat(pitch), heading: CGFloat(bearing))
-            map.setCamera(cam, animated: false)
+            // ⑤ 相机限频 30Hz → 20Hz：60fps 逐帧 setCamera 在高速+转弯叠加重投影是掉帧主因；
+            //   20Hz 肉眼几乎无差别，CPU 再降三分之一（轨迹层仍 60fps 平滑推进）
+            if now - lastCamStamp >= 1.0/20 || pullK >= 1 {
+                map.setCamera(cam, animated: false)
+                lastCamStamp = now
+            }
             // 收尾末尾恢复全景
             if pullK >= 1 && !didFitBack {
                 didFitBack = true
@@ -1170,19 +1353,26 @@ struct ReplayPlayer: View {
     private var hud: some View {
         VStack(spacing: 8) {
             HStack(spacing: 8) {
-                hudButton(engine.playing ? "暂停" : "播放", bg: kBlue) { engine.togglePlay() }
+                hudButton(engine.animating ? (engine.animPaused ? "播放" : "暂停")
+                          : (engine.playing ? "暂停" : "播放"), bg: kBlue) {
+                    engine.togglePrimary()
+                }
                 hudButton(engine.animating ? "停止" : "动画", bg: kOrange) {
                     engine.toggleAnim()
-                }
-                ForEach([1, 2, 4], id: \.self) { x in
-                    chip("\(x)x", on: engine.mult == x, onColor: kBlue) { engine.setMult(x) }
                 }
                 if engine.curSpeedKmh >= 0 {
                     speedBadge(engine.curSpeedKmh, accent: kOrange)
                 }
             }
             HStack(spacing: 8) {
-                Text("动画时长").font(.caption).foregroundColor(.secondary)
+                Text("倍速").font(.caption).foregroundStyle(.secondary)
+                Slider(value: $engine.mult, in: 0.25...4, step: 0.05).tint(.blue)
+                Text(String(format: "%.2fx", engine.mult))
+                    .font(.system(.caption, design: .monospaced))
+                    .frame(width: 52, alignment: .trailing)
+            }
+            HStack(spacing: 8) {
+                Text("动画时长").font(.caption).foregroundStyle(.secondary)
                 ForEach([10, 20, 40, 90], id: \.self) { d in
                     chip("\(d)s", on: engine.animDur == d, onColor: kOrange) {
                         engine.setDur(d)
@@ -1190,38 +1380,62 @@ struct ReplayPlayer: View {
                 }
             }
             HStack(spacing: 8) {
-                Text("风格").font(.caption).foregroundColor(.secondary)
+                Text("风格").font(.caption).foregroundStyle(.secondary)
                 ForEach(ReplayStyles.all, id: \.id) { t in
                     chip(t.label, on: engine.styleName == t.id, onColor: t.accent) {
-                        engine.setStyle(t.id)
+                        engine.selectStyle(t.id)
                     }
                 }
                 chip("跟随", on: engine.followSystem, onColor: kBlue) {
                     engine.setFollowSystem(!engine.followSystem)
                 }
+                chip("要素", on: engine.showPOIPanel, onColor: kBlue) {
+                    engine.showPOIPanel.toggle()
+                }
+            }
+            if engine.showPOIPanel {
+                VStack(spacing: 6) {
+                    HStack(spacing: 8) {
+                        Text("地图要素").font(.caption2).foregroundStyle(.secondary)
+                        Spacer()
+                        Button("全显") { engine.setAllPOI(true) }
+                            .font(.caption2)
+                        Button("全隐") { engine.setAllPOI(false) }
+                            .font(.caption2)
+                    }
+                    LazyVGrid(columns: [GridItem(.adaptive(minimum: 62), spacing: 6)], spacing: 6) {
+                        ForEach(POICatalog.all, id: \.id) { item in
+                            chip(item.label, on: engine.visiblePOI.contains(item.id), onColor: kBlue) {
+                                engine.togglePOI(item.id)
+                            }
+                        }
+                    }
+                }
+                .padding(8)
+                .background(Color(.secondarySystemBackground)).clipShape(RoundedRectangle(cornerRadius: 8))
             }
             Text(engine.info)
                 .font(.system(.caption2, design: .monospaced))
-                .foregroundColor(.secondary)
+                .foregroundStyle(.secondary)
         }
         .padding(12)
         .background(Color(.systemBackground).opacity(0.92))
-        .cornerRadius(12)
+        .clipShape(RoundedRectangle(cornerRadius: 12))
         .shadow(radius: 4)
     }
 
     private func hudButton(_ t: String, bg: UIColor, action: @escaping () -> Void) -> some View {
         Button(action: action) {
-            Text(t).font(.footnote.weight(.medium)).foregroundColor(.white)
+            Text(t).font(.footnote.weight(.medium)).foregroundStyle(.white)
                 .padding(.horizontal, 14).padding(.vertical, 6)
-                .background(Color(bg)).cornerRadius(8)
+                .background(Color(bg)).clipShape(RoundedRectangle(cornerRadius: 8))
         }
     }
     private func chip(_ t: String, on: Bool, onColor: UIColor, action: @escaping () -> Void) -> some View {
         Button(action: action) {
-            Text(t).font(.caption).foregroundColor(on ? .white : .primary)
+            Text(t).font(.caption).foregroundStyle(on ? .white : .primary)
                 .padding(.horizontal, 10).padding(.vertical, 5)
-                .background(on ? Color(onColor) : Color(.systemGray5)).cornerRadius(6)
+                .background(on ? Color(onColor) : Color(.systemGray5)).clipShape(RoundedRectangle(cornerRadius: 6))
         }
     }
 
@@ -1229,8 +1443,8 @@ struct ReplayPlayer: View {
     private func speedBadge(_ kmh: Int, accent: UIColor) -> some View {
         Text("\(kmh) km/h")
             .font(.system(.caption, design: .monospaced)).bold()
-            .foregroundColor(.white)
+            .foregroundStyle(.white)
             .padding(.horizontal, 10).padding(.vertical, 5)
-            .background(Color(accent)).cornerRadius(6)
+            .background(Color(accent)).clipShape(RoundedRectangle(cornerRadius: 6))
     }
 }
