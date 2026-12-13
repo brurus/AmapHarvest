@@ -509,8 +509,8 @@ final class TraceRenderer: MKOverlayPathRenderer {
         if fullMapPts.isEmpty { fullMapPts = ov.segmentsFull.map { $0.map(MKMapPoint.init) } }
         if !fullMapPts.isEmpty {
             context.addPath(path(ofPoints: fullMapPts))
-            context.setStrokeColor(st.ghost.withAlphaComponent(0.5).cgColor)
-            context.setLineWidth(3 / zs)
+            context.setStrokeColor(st.ghost.withAlphaComponent(0.28).cgColor)
+            context.setLineWidth(2 / zs)
             context.strokePath()
         }
         // ── 已走线：光晕描边 + 芯线（标准/卫星统一画法）──
@@ -966,7 +966,9 @@ final class ReplayEngine: NSObject, ObservableObject, MKMapViewDelegate {
 
     /// 流光段坐标（沿已走路线滑动的一段亮线，按跳点分段；空 = 隐藏）
     private func flowCoords(_ t: Double, km: Double) -> [[CLLocationCoordinate2D]] {
-        let flowLen = max(0.25, total*0.05)
+        // 流光固定短长度（300m~1.2km）：原 total*0.05 在 800km 长途上算出 40km 超长流光，
+        // 两段 offset 叠加后看起来像第二条平行轨迹（短轨迹时长度正常故此前未暴露）
+        let flowLen = min(max(300.0, total*0.006), 1200.0)
         guard km > flowLen*0.6, total > 0 else { return [] }
         var segs: [[CLLocationCoordinate2D]] = []
         for offset in [0.0, 0.5] {
@@ -1062,6 +1064,8 @@ final class ReplayEngine: NSObject, ObservableObject, MKMapViewDelegate {
             lastFrameTime = CACurrentMediaTime()
             displayLink?.invalidate()
             displayLink = CADisplayLink(target: self, selector: #selector(animFrame))
+            // 显式声明高帧率区间：ProMotion(120Hz) 设备跑满 120fps，普通屏自动回落 60
+            displayLink?.preferredFrameRateRange = CAFrameRateRange(minimum: 60, maximum: 120, preferred: 120)
             displayLink?.add(to: .main, forMode: .common)
         } else {
             animPaused = true
@@ -1137,6 +1141,8 @@ final class ReplayEngine: NSObject, ObservableObject, MKMapViewDelegate {
         didFitBack = false
         displayLink?.invalidate()
         displayLink = CADisplayLink(target: self, selector: #selector(animFrame))
+        // 显式声明高帧率区间：ProMotion(120Hz) 设备跑满 120fps，普通屏自动回落 60
+        displayLink?.preferredFrameRateRange = CAFrameRateRange(minimum: 60, maximum: 120, preferred: 120)
         displayLink?.add(to: .main, forMode: .common)
     }
     func stopAnim() {
@@ -1274,9 +1280,9 @@ final class ReplayEngine: NSObject, ObservableObject, MKMapViewDelegate {
             }
             let cam = MKMapCamera(lookingAtCenter: camCenter.coordinate, fromDistance: dist,
                                   pitch: CGFloat(pitch), heading: CGFloat(bearing))
-            // ⑤ 相机限频 30Hz → 20Hz：60fps 逐帧 setCamera 在高速+转弯叠加重投影是掉帧主因；
-            //   20Hz 肉眼几乎无差别，CPU 再降三分之一（轨迹层仍 60fps 平滑推进）
-            if now - lastCamStamp >= 1.0/20 || pullK >= 1 {
+            // ⑤ 相机限频 20Hz → 60Hz：120Hz 屏上 20Hz 会让镜头滞后车头 6 帧、台阶感明显；
+            //   提到 60Hz（每 2 帧一次）镜头紧跟车头，重投影开销可控；终点拉高段 pullK>=1 绕过限频逐帧贴合
+            if now - lastCamStamp >= 1.0/60 || pullK >= 1 {
                 map.setCamera(cam, animated: false)
                 lastCamStamp = now
             }
