@@ -1696,7 +1696,7 @@ struct ReplayPlayer: View {
     var body: some View {
         ZStack(alignment: .bottom) {
             MapViewHost(engine: engine, track: track).ignoresSafeArea()
-            hud.padding(.bottom, 10).padding(.horizontal, 8)
+            hud.padding(.horizontal, 10).padding(.bottom, 10)
         }
         .overlay(alignment: .top) { titleBar }
         .overlay(alignment: .topTrailing) {
@@ -1779,11 +1779,12 @@ struct ReplayPlayer: View {
                 if expanded {
                     detailPanel
                         .padding(12)
+                        .padding(.horizontal, 8)
                         .glassEffect(.regular.interactive(), in: RoundedRectangle(cornerRadius: 22, style: .continuous))
                         .transition(.opacity.combined(with: .scale(scale: 0.96, anchor: .bottom)))
                 }
                 controlBar
-                    .padding(12)
+                    .padding(.horizontal, 14).padding(.vertical, 12)
                     .glassEffect(.regular.interactive(), in: UnevenRoundedRectangle(
                         topLeadingRadius: 22,
                         bottomLeadingRadius: bottomGlassRadius,
@@ -1794,11 +1795,11 @@ struct ReplayPlayer: View {
         }
     }
 
-    /// 主控条底部圆角：屏幕物理圆角减去面板到屏幕边缘的留白（水平 8 + 底 10 ≈ 同心偏移），
-    /// 读不到私有值时回退 40（覆盖主流机型区间）
+    /// 主控条底部圆角：面板四周等距内缩 10pt，圆角 = 屏幕物理圆角 − 10，
+    /// 两弧圆心重合（同心圆弧），视觉上与屏幕圆角平行贴合；读不到私有值时回退 42
     private var bottomGlassRadius: CGFloat {
         let screenR = UIScreen.main.displayCornerRadius
-        return screenR > 0 ? max(14, screenR - 14) : 40
+        return screenR > 0 ? max(14, screenR - 10) : 42
     }
 
     // ── 主控条：大圆播放钮 + 动画钮 + 可拖进度条 + 百分比 + 展开钮 ──
