@@ -99,9 +99,15 @@ struct HistoryView: View {
                     // ScrollView 不会），否则已加载但无记录时是一片空白
                     VStack {
                         Spacer(minLength: 0)
-                        Text("暂无运动记录")
-                            .font(.subheadline)
-                            .foregroundStyle(.secondary)
+                        if HealthKitManager.healthUnavailable {
+                            Label("当前签名未含 HealthKit 权限，健康数据不可用", systemImage: "heart.slash")
+                                .font(.subheadline)
+                                .foregroundStyle(.secondary)
+                        } else {
+                            Text("暂无运动记录")
+                                .font(.subheadline)
+                                .foregroundStyle(.secondary)
+                        }
                         Spacer(minLength: 0)
                     }
                 } else {
