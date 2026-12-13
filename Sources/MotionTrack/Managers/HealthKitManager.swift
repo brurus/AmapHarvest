@@ -11,11 +11,56 @@
 final class HealthKitManager: ObservableObject {
     static let shared = HealthKitManager()
 
-    /// HealthKit entitlement 权威探测：直接尝试创建 HKHealthStore，
-    /// 无 entitlement 时系统抛 NSException，由 ObjC 桥（HealthKitProbe.m 的 @try）捕获返回 false。
-    /// 不再读 embedded.mobileprovision 文本判断——「描述文件含键」不等于「二进制签名含键」，
-    /// 两者不一致时文本检测误判 YES，随后 HKHealthStore() 依旧崩（正是上一版闪退根因）。
-    nonisolated private static let entitlementOK: Bool = ZDHealthKitEntitlementAvailable()
+    /// HealthKit entitlement 终极检测：解析 Mach-O 代码签名段，只扫签名 blob 内部。
+    /// 流程：读自己可执行文件 → 找 LC_CODE_SIGNATURE 载入命令 → SuperBlob(FADR0CC0)
+    /// → 找 CSSLOT_ENTITLEMENTS(槽类型 5) → 在该 blob 内搜 "com.apple.developer.healthkit"
+    /// （XML plist 形态）或其 DER OID（压缩形态）。
+    /// 只扫签名段 = 代码段里的搜索模式常量不会造成误命中（整文件扫描会搜到自己，恒误判 true）。
+    /// 全程零 HealthKit 调用——无 entitlement 的 HKHealthStore() 在部分系统直接 abort，
+    /// NSException 都不抛，@try 兜不住（前两版闪退根因）。
+    /// 未签名（CI 裸包）或签名无健康键 → false → 整体降级；侧载工具装机时补签，装完即真值。
+    nonisolated private static let entitlementOK: Bool = {
+        guard let path = Bundle.main.executablePath,
+              let bin = try? Data(contentsOf: URL(fileURLWithPath: path)) else { return false }
+        func u32le(_ p: Int) -> Int {
+            Int(bin[p]) | Int(bin[p+1]) << 8 | Int(bin[p+2]) << 16 | Int(bin[p+3]) << 24
+        }
+        func u32be(_ p: Int) -> Int {
+            Int(bin[p]) << 24 | Int(bin[p+1]) << 16 | Int(bin[p+2]) << 8 | Int(bin[p+3])
+        }
+        guard bin.count > 64, u32le(0) == 0xFEEDFACF else { return false }   // MH_MAGIC_64
+        let ncmds = u32le(16)
+        var off = 32
+        var sigOff = -1
+        for _ in 0..<ncmds {
+            let size = u32le(off + 4)
+            if u32le(off) == 0x1D {                 // LC_CODE_SIGNATURE
+                sigOff = u32le(off + 8)             // dataoff
+                break
+            }
+            guard size > 8 else { break }
+            off += size
+        }
+        guard sigOff > 0, sigOff + 8 <= bin.count,
+              u32be(sigOff) == 0xFADE0CC0 else { return false }   // 未签名裸包
+        let count = u32be(sigOff + 4)
+        for i in 0..<count {
+            let base = sigOff + 8 + i * 8
+            guard base + 8 <= bin.count else { break }
+            if u32be(base) == 5 {                   // CSSLOT_ENTITLEMENTS
+                let pl = sigOff + u32be(base + 4)
+                guard pl + 4 <= bin.count else { return false }
+                let length = u32be(pl)
+                let start = pl + 4, end = pl + length
+                guard start < end, end <= bin.count else { return false }
+                let blob = bin.subdata(in: start..<end)
+                if blob.range(of: Data("com.apple.developer.healthkit".utf8)) != nil { return true }
+                let derOID = Data([0x2A, 0x86, 0x48, 0x86, 0xF7, 0x63, 0x64, 0x06, 0x01, 0x19])
+                return blob.range(of: derOID) != nil
+            }
+        }
+        return false
+    }()
     /// 历史页/记录页用于显示「健康数据不可用」提示
     nonisolated static var healthUnavailable: Bool { !entitlementOK }
 
