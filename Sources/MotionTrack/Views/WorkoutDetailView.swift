@@ -59,7 +59,7 @@ struct WorkoutDetailView: View {
         // 移除强制 .preferredColorScheme(.dark)——它沿呈现链把整个 app 拖入深色。
         // 详情页改为跟随系统配色：卡片/文字/分隔线全部语义色自动适配；
         // hero 地图底部深色渐变保证白字两模式均可读。
-        .onAppear { Task { await loader.load(workout) } }
+        .onAppear { loader.load(workout) }
     }
 
     // MARK: - Hero（沉浸式地图）
@@ -312,8 +312,6 @@ private struct HeartRateChartView: View {
 
 // MARK: - 详情页数据加载器（步数 / 卡路里 / 心率 / 天气 / 位置）
 
-/// Swift 6：@MainActor + async；HealthKit / 反地理编码 / 天气请求全部 async 化
-@MainActor
 final class DetailDataLoader: ObservableObject {
     @Published var stepCount: Int = 0
     @Published var calories: Double = 0
@@ -322,23 +320,29 @@ final class DetailDataLoader: ObservableObject {
     @Published var locationText: String = "定位中…"
     private var didLoad = false
 
-    nonisolated init() {}
-
-    func load(_ workout: WorkoutSummary) async {
+    func load(_ workout: WorkoutSummary) {
         guard !didLoad else { return }
         didLoad = true
 
         // 步数 + 卡路里 + 心率（HealthKit 单条查询）
-        let details = await HealthKitManager.shared.fetchWorkoutDetails(for: workout)
-        stepCount = details.steps
-        calories = details.calories
-        heartRateSamples = details.heartRate
+        HealthKitManager.shared.fetchWorkoutDetails(for: workout) { [weak self] steps, calories, samples in
+            DispatchQueue.main.async {
+                self?.stepCount = steps
+                self?.calories = calories
+                self?.heartRateSamples = samples
+            }
+        }
 
         guard let loc = workout.route.first else { return }
         let coordinate = loc.coordinate
 
         // 位置：CLGeocoder 反地理编码（取城市/地名）
-        locationText = await Self.reverseGeocode(loc)
+        CLGeocoder().reverseGeocodeLocation(loc) { placemarks, _ in
+            if let p = placemarks?.first {
+                let name = p.locality ?? p.name ?? "未知位置"
+                DispatchQueue.main.async { self.locationText = name }
+            }
+        }
 
         // 天气：Open-Meteo 免费接口（无需 key）
         var comp = URLComponents(string: "https://api.open-meteo.com/v1/forecast")!
@@ -348,22 +352,15 @@ final class DetailDataLoader: ObservableObject {
             URLQueryItem(name: "current", value: "temperature_2m")
         ]
         guard let url = comp.url else { return }
-        if let (data, _) = try? await URLSession.shared.data(from: url),
-           let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-           let current = json["current"] as? [String: Any],
-           let temp = current["temperature_2m"] as? Double {
-            weatherText = String(format: "%.0f°C", temp)
-        }
-    }
-
-    /// 反地理编码收口为 async（continuation，结果回 MainActor）
-    nonisolated private static func reverseGeocode(_ loc: CLLocation) async -> String {
-        await withCheckedContinuation { cont in
-            CLGeocoder().reverseGeocodeLocation(loc) { placemarks, _ in
-                let name = placemarks?.first.map { $0.locality ?? $0.name ?? "未知位置" } ?? "未知位置"
-                cont.resume(returning: name)
+        URLSession.shared.dataTask(with: url) { data, _, _ in
+            guard let data,
+                  let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                  let current = json["current"] as? [String: Any],
+                  let temp = current["temperature_2m"] as? Double else { return }
+            DispatchQueue.main.async {
+                self.weatherText = String(format: "%.0f°C", temp)
             }
-        }
+        }.resume()
     }
 }
 
