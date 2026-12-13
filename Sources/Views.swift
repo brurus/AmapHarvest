@@ -3,11 +3,11 @@ import SwiftUI
 struct ContentView: View {
     var body: some View {
         TabView {
-            Tab("轨迹列表", systemImage: "list.bullet") {
-                NavigationStack { GPXListView() }
-            }
             Tab("全景地图", systemImage: "map") {
                 NavigationStack { AllTracksScreen() }
+            }
+            Tab("轨迹列表", systemImage: "list.bullet") {
+                NavigationStack { GPXListView() }
             }
         }
     }
