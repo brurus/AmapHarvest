@@ -2,14 +2,14 @@ import Foundation
 
 // MARK: - 轨迹文件解析（GPX / KML / 高德JSON / CSV 自动识别）
 
-struct GPXPoint {
+struct GPXPoint: Sendable {
     var lat: Double = 0
     var lon: Double = 0
     var time: Date?
     var speed: Double?
 }
 
-struct GPXTrack {
+struct GPXTrack: Sendable {
     var name: String = ""
     var points: [GPXPoint] = []
     var distance: Double {   // 球面距离累加，米
