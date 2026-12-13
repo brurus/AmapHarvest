@@ -1603,15 +1603,51 @@ final class AllTracksLoader: ObservableObject {
         didLoad = false
         loadedFileCount = urls.count
 
-        // 渐进式：每批 24 文件扫完立刻回主线程画线，不等全部扫完
-        // 优先级 utility：不与单条轨迹解析（userInitiated）抢后台线程池
         let snapshot = urls
         let cats = categories
+        // 指纹：文件名+大小（纯 stat，零内容 IO）→ 文件没变就能命中缓存
+        let fp = await Task.detached(priority: .userInitiated) { Self.fingerprint(snapshot) }.value
+
+        // 记忆秒开：指纹一致直接从磁盘缓存回放折线，跳过全部 GPX 解析
+        if !force,
+           let cached = await Task.detached(priority: .userInitiated) { Self.readCache(fp) }.value,
+           !cached.isEmpty {
+            var cnt: [String: Int] = [:]
+            var total = 0
+            var k = 0
+            let step = 80
+            while k < cached.count {
+                let end = min(k + step, cached.count)
+                var newLines: [LineLine] = []
+                for r in cached[k..<end] {
+                    var coords = [CLLocationCoordinate2D]()
+                    coords.reserveCapacity(r.pts.count)
+                    for (la, lo) in r.pts { coords.append(CLLocationCoordinate2D(latitude: la, longitude: lo)) }
+                    newLines.append(LineLine(cat: r.cat, polyline: MKPolyline(coordinates: &coords, count: coords.count)))
+                    cnt[r.cat, default: 0] += 1
+                    total += r.pts.count
+                }
+                groups.append(contentsOf: newLines)
+                counts = cnt
+                pointCount = total
+                diag = "缓存回放 \(end)/\(cached.count) 段…"
+                k = end
+                await Task.yield()   // 每批让主线程喘口气，界面不掉帧
+            }
+            loading = false
+            didLoad = true
+            diag = "缓存秒开：\(urls.count) 文件 · \(groups.count) 段 · \(total) 点"
+            return
+        }
+
+        // 渐进式：每批 24 文件扫完立刻回主线程画线，不等全部扫完
+        // 优先级 utility：不与单条轨迹解析（userInitiated）抢后台线程池
         var cnt: [String: Int] = counts
         var total = pointCount
         var done = 0
         let batch = 24
         var i = 0
+        var rawAll: [RawLine] = []   // 全量原始点，扫完写缓存
         while i < snapshot.count {
             let end = min(i + batch, snapshot.count)
             let slice = Array(snapshot[i..<end])
@@ -1631,6 +1667,7 @@ final class AllTracksLoader: ObservableObject {
                 }
                 return out
             }.value
+            rawAll.append(contentsOf: raw)
             // 主线程构造这一批 polyline（抽稀后每批仅数千点，<20ms）
             var newLines: [LineLine] = []
             for r in raw {
@@ -1648,6 +1685,9 @@ final class AllTracksLoader: ObservableObject {
             diag = "已扫 \(done)/\(urls.count) 文件 · \(groups.count) 段 · \(total) 点"
             i = end
         }
+        // 扫描结果落盘，下次启动秒开
+        let cacheLines = rawAll
+        Task.detached(priority: .utility) { Self.writeCache(cacheLines, fp: fp) }
         loading = false
         didLoad = true
         diag = "\(urls.count) 文件 · \(groups.count) 段 · \(total) 点"
@@ -1666,6 +1706,75 @@ final class AllTracksLoader: ObservableObject {
         }
         if let lastPt = pts.last, let outLast = out.last, outLast != lastPt { out.append(lastPt) }
         return out
+    }
+
+    // MARK: 全景缓存（记忆功能）
+
+    nonisolated private static var cacheURL: URL {
+        FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask)[0]
+            .appendingPathComponent("alltracks.cache")
+    }
+
+    /// 指纹 = FNV-1a(文件名 + 文件大小)，只 stat 不读内容，707 文件 <10ms
+    nonisolated private static func fingerprint(_ urls: [URL]) -> UInt64 {
+        var h: UInt64 = 0xcbf29ce484222325
+        let fm = FileManager.default
+        for u in urls.sorted(by: { $0.lastPathComponent < $1.lastPathComponent }) {
+            let sz = (try? fm.attributesOfItem(atPath: u.path)[.size] as? Int64) ?? 0
+            for byte in u.lastPathComponent.utf8 { h = (h ^ UInt64(byte)) &* 0x100000001b3 }
+            for byte in ":\(sz)\n".utf8 { h = (h ^ UInt64(byte)) &* 0x100000001b3 }
+        }
+        return h
+    }
+
+    /// 读缓存。格式：magic "ATC1" + u64 指纹 + u32 行数 + 每行(cat u16len+bytes / u32 点数 / 每点 i32 度*1e6)
+    nonisolated private static func readCache(_ fp: UInt64) -> [RawLine]? {
+        guard let d = try? Data(contentsOf: cacheURL) else { return nil }
+        let b = [UInt8](d)
+        guard b.count > 16, Array(b[0..<4]) == Array("ATC1".utf8) else { return nil }
+        func u16(_ i: Int) -> UInt32 { UInt32(b[i]) | UInt32(b[i+1]) << 8 }
+        func u32(_ i: Int) -> UInt32 { u16(i) | u16(i+2) << 16 }
+        func u64(_ i: Int) -> UInt64 { UInt64(u32(i)) | UInt64(u32(i+4)) << 32 }
+        guard u64(4) == fp else { return nil }
+        let n = Int(u32(12))
+        var i = 16
+        var out: [RawLine] = []
+        out.reserveCapacity(n)
+        for _ in 0..<n {
+            let cl = Int(u16(i)); i += 2
+            guard i + cl + 4 <= b.count else { return nil }
+            let cat = String(decoding: b[i..<i+cl], as: UTF8.self); i += cl
+            let pc = Int(u32(i)); i += 4
+            var pts: [(Double, Double)] = []
+            pts.reserveCapacity(pc)
+            for _ in 0..<pc {
+                guard i + 8 <= b.count else { return nil }
+                let la = Double(Int32(bitPattern: u32(i))) / 1e6; i += 4
+                let lo = Double(Int32(bitPattern: u32(i))) / 1e6; i += 4
+                pts.append((la, lo))
+            }
+            if pts.count >= 2 { out.append(RawLine(cat: cat, pts: pts)) }
+        }
+        return out
+    }
+
+    /// 写缓存（原子写，小端序；坐标乘 1e6 存整数，精度≈0.1m 足够全景）
+    nonisolated private static func writeCache(_ lines: [RawLine], fp: UInt64) {
+        var d = Data()
+        d.append(contentsOf: Array("ATC1".utf8))
+        withUnsafeBytes(of: fp.littleEndian) { d.append(contentsOf: $0) }
+        withUnsafeBytes(of: UInt32(lines.count).littleEndian) { d.append(contentsOf: $0) }
+        for l in lines {
+            let cs = Array(l.cat.utf8)
+            withUnsafeBytes(of: UInt16(cs.count).littleEndian) { d.append(contentsOf: $0) }
+            d.append(contentsOf: cs)
+            withUnsafeBytes(of: UInt32(l.pts.count).littleEndian) { d.append(contentsOf: $0) }
+            for p in l.pts {
+                withUnsafeBytes(of: UInt32(bitPattern: Int32(p.0 * 1e6)).littleEndian) { d.append(contentsOf: $0) }
+                withUnsafeBytes(of: UInt32(bitPattern: Int32(p.1 * 1e6)).littleEndian) { d.append(contentsOf: $0) }
+            }
+        }
+        try? d.write(to: cacheURL, options: .atomic)
     }
 
     /// 拆 <trk> 块；无 <trk> 则整篇当一块
@@ -1705,41 +1814,49 @@ struct AllTracksMap: UIViewRepresentable {
     }
 
     func updateUIView(_ m: MKMapView, context: Context) {
-        let desired = loader.groups
         let co = context.coordinator
-        // force 刷新（revision 变化）→ 全量重建
-        if co.lastRevision != loader.revision {
-            co.lastRevision = loader.revision
-            co.added.removeAll()
-            co.catMap.removeAll()
-            m.removeOverlays(m.overlays)
+        // 数据没变（段数 + 版本都一致）→ 不动地图，杜绝无谓重绘
+        if co.builtCount == loader.groups.count && co.lastRevision == loader.revision { return }
+        co.lastRevision = loader.revision
+        co.builtCount = loader.groups.count
+        // 全量换装：把几百条散线合并成每分类一条 MKMultiPolyline
+        // renderer 从 707 个降到 ≤3 个，缩小视野拖动时每帧重绘开销降两个数量级
+        m.removeOverlays(m.overlays)
+        co.catMap.removeAll()
+        var overlays: [MKMultiPolyline] = []
+        let byCat = Dictionary(grouping: loader.groups, by: \.cat)
+        for (cat, ls) in byCat {
+            guard !ls.isEmpty else { continue }
+            let mp = MKMultiPolyline(polylines: ls.map { $0.polyline })
+            co.catMap[ObjectIdentifier(mp)] = cat
+            overlays.append(mp)
         }
-        // 渐进式增量：只添加没加过的新线（ObjectIdentifier 每次加载都是新对象）
-        var fresh: [LineLine] = []
-        for g in desired where co.added.contains(ObjectIdentifier(g.polyline)) == false {
-            co.added.insert(ObjectIdentifier(g.polyline))
-            co.catMap[ObjectIdentifier(g.polyline)] = g.cat
-            fresh.append(g)
-        }
-        if !fresh.isEmpty {
-            m.addOverlays(fresh.map { $0.polyline })
-            // 累计 bounding fit：线陆续铺开时视野随之扩展（无动画，避免逐帧重绘卡顿）
-            var rect = desired[0].polyline.boundingMapRect
-            for g in desired.dropFirst() { rect = rect.union(g.polyline.boundingMapRect) }
+        m.addOverlays(overlays)
+        // 全国 bounding fit（无动画，避免逐帧重绘）
+        if let first = loader.groups.first {
+            var rect = first.polyline.boundingMapRect
+            for g in loader.groups.dropFirst() { rect = rect.union(g.polyline.boundingMapRect) }
             m.setVisibleMapRect(rect, edgePadding: UIEdgeInsets(top: 70, left: 40, bottom: 120, right: 40), animated: false)
         }
     }
 
     final class Coordinator: NSObject, MKMapViewDelegate {
-        var added: Set<ObjectIdentifier> = []
         var catMap: [ObjectIdentifier: String] = [:]
-        var lastRevision = 0
+        var lastRevision = -1
+        var builtCount = -1
         func mapView(_ mapView: MKMapView, rendererFor overlay: MKOverlay) -> MKOverlayRenderer {
+            if let mp = overlay as? MKMultiPolyline {
+                let r = MKMultiPolylineRenderer(multiPolyline: mp)
+                let cat = catMap[ObjectIdentifier(mp)] ?? "其他"
+                r.strokeColor = AllTracksScreen.color(for: cat).withAlphaComponent(0.92)
+                r.lineWidth = cat == "导航" ? 2.8 : 2.5
+                return r
+            }
             guard let pl = overlay as? MKPolyline else { return MKOverlayRenderer(overlay: overlay) }
             let r = MKPolylineRenderer(polyline: pl)
             let cat = catMap[ObjectIdentifier(pl)] ?? "其他"
-            r.strokeColor = AllTracksScreen.color(for: cat).withAlphaComponent(0.75)
-            r.lineWidth = cat == "导航" ? 2.2 : 2.0
+            r.strokeColor = AllTracksScreen.color(for: cat).withAlphaComponent(0.92)
+            r.lineWidth = cat == "导航" ? 2.8 : 2.5
             return r
         }
     }
@@ -1764,9 +1881,9 @@ struct AllTracksScreen: View {
                     .buttonStyle(.glass)
                 }
                 HStack(spacing: 14) {
-                    legend(.blue, "导航 \(loader.counts["导航"] ?? 0)")
-                    legend(.orange, "巡航 \(loader.counts["巡航"] ?? 0)")
-                    legend(.gray, "其他 \(loader.counts["其他"] ?? 0)")
+                    legend(color(for: "导航"), "导航 \(loader.counts["导航"] ?? 0)")
+                    legend(color(for: "巡航"), "巡航 \(loader.counts["巡航"] ?? 0)")
+                    legend(color(for: "其他"), "其他 \(loader.counts["其他"] ?? 0)")
                 }
                 Text(loader.diag).font(.caption2).foregroundStyle(.secondary)
                 if loader.loading { ProgressView().scaleEffect(0.8) }
@@ -1789,14 +1906,29 @@ struct AllTracksScreen: View {
         await loader.load(urls: lib.files, categories: lib.categories, force: force)
     }
 
-    private func legend(_ c: Color, _ t: String) -> some View {
+    private func legend(_ c: UIColor, _ t: String) -> some View {
         HStack(spacing: 4) {
-            Circle().fill(c).frame(width: 8, height: 8)
+            Circle().fill(Color(uiColor: c)).frame(width: 8, height: 8)
             Text(t).font(.caption2).foregroundStyle(.secondary)
         }
     }
 
+    /// 轨迹分类色：不用 system 系（在地图底图上对比度差），改用高饱和专用色，
+    /// 并按深/浅色模式动态解析——深色模式取亮色版，浅色模式取浓色版
     static func color(for cat: String) -> UIColor {
-        cat == "导航" ? UIColor.systemBlue : cat == "巡航" ? UIColor.systemOrange : UIColor.systemGray
+        UIColor { trait in
+            let dark = trait.userInterfaceStyle == .dark
+            switch cat {
+            case "导航":
+                return dark ? UIColor(red: 0.30, green: 0.65, blue: 1.00, alpha: 1)   // 亮蓝 #4DA6FF
+                            : UIColor(red: 0.00, green: 0.38, blue: 0.95, alpha: 1)   // 浓蓝 #0061F2
+            case "巡航":
+                return dark ? UIColor(red: 1.00, green: 0.63, blue: 0.18, alpha: 1)   // 亮橙 #FFA12E
+                            : UIColor(red: 0.93, green: 0.40, blue: 0.02, alpha: 1)   // 浓橙 #ED6605
+            default:
+                return dark ? UIColor(red: 0.80, green: 0.52, blue: 1.00, alpha: 1)   // 亮紫 #CC85FF
+                            : UIColor(red: 0.55, green: 0.24, blue: 0.82, alpha: 1)   // 浓紫 #8C3DD1
+            }
+        }
     }
 }
