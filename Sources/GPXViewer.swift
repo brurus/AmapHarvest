@@ -162,20 +162,29 @@ private extension URL {
         return nil
     }
     /// 从文件名解析轨迹记录时间（兼容 707 拆分版与 DETAILED 版），解析不到返回 distantPast
-    var trackDate: Date {
-        let name = strippedName
+    /// 文件名日期解析：formatter 静态缓存（DateFormatter 创建 ~0.5ms/个，
+    /// 707 文件逐个 new 曾在启动主线程阻塞 0.3~0.7s——开屏卡顿主源之一）
+    private static let dfFull: DateFormatter = {
         let df = DateFormatter()
         df.locale = Locale(identifier: "en_US_POSIX")
+        df.dateFormat = "yyyy-MM-dd HH'_'mm"
+        return df
+    }()
+    private static let dfDetailed: DateFormatter = {
+        let df = DateFormatter()
+        df.locale = Locale(identifier: "en_US_POSIX")
+        df.dateFormat = "yyyyMMdd'_'HHmm"
+        return df
+    }()
+
+    var trackDate: Date {
+        let name = strippedName
         // 707 拆分版：2021-11-17 05_54 起点 → 终点
-        if name.count >= 16 {
-            df.dateFormat = "yyyy-MM-dd HH'_'mm"
-            if let d = df.date(from: String(name.prefix(16))) { return d }
-        }
+        if name.count >= 16, let d = Self.dfFull.date(from: String(name.prefix(16))) { return d }
         // DETAILED 版：DETAILED_20210907_1004_起点_to_终点
         if name.hasPrefix("DETAILED_"), name.count >= 22 {
             let st = name.index(name.startIndex, offsetBy: 9)
-            df.dateFormat = "yyyyMMdd'_'HHmm"
-            if let d = df.date(from: String(name[st...].prefix(13))) { return d }
+            if let d = Self.dfDetailed.date(from: String(name[st...].prefix(13))) { return d }
         }
         return .distantPast
     }
@@ -225,8 +234,6 @@ struct GPXListView: View {
     @State private var showSettings = false
     /// 按分类分好组、组内按时间倒序的列表数据
     @State private var sections: [(cat: String, files: [URL])] = []
-    /// 分类诊断行：前缀命中率 + 样例文件名
-    @State private var diagText = ""
 
     var body: some View {
         Group {
@@ -248,10 +255,6 @@ struct GPXListView: View {
                         Text("共 \(lib.files.count) 条").font(.caption2).foregroundStyle(.secondary)
                     }
                     .padding(.horizontal, 16).padding(.vertical, 8)
-                    if !diagText.isEmpty {
-                        Text(diagText).font(.caption2).foregroundStyle(.tertiary)
-                            .padding(.horizontal, 16)
-                    }
                     List {
                         ForEach(sections, id: \.cat) { sec in
                             Section("\(sec.cat) · \(sec.files.count) 条") {
@@ -337,22 +340,19 @@ struct GPXListView: View {
     }
 
     /// 按分类分组 + 组内时间倒序；导航 → 巡航 → 其他 固定顺序
-    /// 顺带产出诊断行：文件名前缀命中率 + 样例文件名，一眼定位是数据没带分类还是解析失败
     private func rebuildSections() {
-        var b: [String: [URL]] = [:]
-        var fnHit = 0
+        var b: [String: [(url: URL, date: Date)]] = [:]
         for f in lib.files {
-            if URL.categoryPrefix(in: f.lastPathComponent) != nil { fnHit += 1 }
             let cat = (lib.categories[f] ?? f.categoryTag.map(URL.normalizeCat)) ?? "其他"
-            b[cat, default: []].append(f)
+            b[cat, default: []].append((f, f.trackDate))   // 日期每文件只解析一次
         }
-        for k in b.keys { b[k]?.sort { $0.trackDate > $1.trackDate } }
+        // Schwartzian transform：先带键排序再展开。此前 sort 闭包每次比较都调 trackDate，
+        // 707 条 ≈ 6500 比较 × 2 次解析 ≈ 1.3 万次文件名解析——切列表卡顿主源
+        for k in b.keys { b[k]?.sort { $0.date > $1.date } }
         sections = ["导航", "巡航", "其他"].compactMap { c in
             guard let fs = b[c], !fs.isEmpty else { return nil }
-            return (cat: c, files: fs)
+            return (cat: c, files: fs.map(\.url))
         }
-        let sample = lib.files.first?.lastPathComponent.prefix(30) ?? ""
-        diagText = lib.files.isEmpty ? "" : "文件名带前缀 \(fnHit)/\(lib.files.count) · 样例：\(sample)"
     }
 
     private func categoryColor(_ cat: String) -> Color {
@@ -371,11 +371,17 @@ struct GPXListView: View {
         let b = (try? u.resourceValues(forKeys: [.fileSizeKey]))?.fileSize ?? 0
         return b > 1024*1024 ? String(format: "%.1f MB", Double(b)/1048576) : "\(b/1024) KB"
     }
+    private static let listDateFmt: DateFormatter = {
+        let f = DateFormatter()
+        f.locale = Locale(identifier: "en_US_POSIX")
+        f.dateFormat = "MM-dd HH:mm"
+        return f
+    }()
+
     private func fmtDate(_ u: URL) -> String {
         let d = u.trackDate
         if d == .distantPast { return "无时间" }
-        let f = DateFormatter(); f.dateFormat = "MM-dd HH:mm"
-        return f.string(from: d)
+        return Self.listDateFmt.string(from: d)
     }
 }
 
@@ -857,6 +863,7 @@ final class ReplayEngine: NSObject, ObservableObject, MKMapViewDelegate {
     private var camCenter: MKMapPoint = MKMapPoint()   // 相机中心平滑跟随状态（倍速快时限速，底图跟得上）
     private var camCenterInit = false              // 相机中心是否已初始化（首帧/重启直接对齐车头）
     private var lastCamStamp: CFTimeInterval = 0   // 相机上次写入时刻（限频 20Hz）
+    private var lastUIStamp: CFTimeInterval = 0    // SwiftUI 状态上次发布时刻（限频 8Hz）
     private lazy var timeFmt: DateFormatter = {
         let f = DateFormatter(); f.dateFormat = "HH:mm:ss"; return f
     }()
@@ -952,7 +959,7 @@ final class ReplayEngine: NSObject, ObservableObject, MKMapViewDelegate {
         // 记录全景镜头参数（可视宽度 + 相机高度），巡航/收尾按比例推拉，收尾与拉高末态一致不跳变
         fitCameraCenter = CLLocationCoordinate2D(latitude: (minLat+maxLat)/2, longitude: (minLon+maxLon)/2)
         fitSpanW = map.visibleMapRect.size.width
-        fitAlt = map.camera.altitude
+        fitAlt = map.camera.centerCoordinateDistance   // = fromDistance 同义量纲（pitch 0 时与 altitude 相等），非弃用
         syncCarView(pulse: overlay?.pulsePhase ?? -1)
     }
 
@@ -1451,6 +1458,10 @@ final class ReplayEngine: NSObject, ObservableObject, MKMapViewDelegate {
         camCenterInit = false
         lastCamStamp = 0
         didFitBack = false
+        // 重播恢复默认视角：清除上一次捏合遗留的自定义缩放态，
+        // 否则引擎永远走「只跟中心/俯角、距离交还用户」分支，预设档位失效
+        zoomCustom = false
+        pinchActive = false
         useScreenCar()          // 摘 annotation → 屏幕层单写者（错位根修）
         displayLink?.invalidate()
         displayLink = CADisplayLink(target: self, selector: #selector(animFrame))
@@ -1532,7 +1543,6 @@ final class ReplayEngine: NSObject, ObservableObject, MKMapViewDelegate {
         lastFrameTime = now
         let t = animElapsed
         let dur = Double(animDur)
-        animPct = min(max(t / dur, 0), 1)
 
         // ── 三段式时间轴 ──
         let introEnd = min(1.05, dur*0.12)              // 镜头俯冲进入
@@ -1553,7 +1563,6 @@ final class ReplayEngine: NSObject, ObservableObject, MKMapViewDelegate {
         doneIdx = min(i, pts.count-1)
         lastCarCoord = coord
         lastHeading = headingAt(i)
-        curSpeedKmh = speedAt(min(i, pts.count-1))
 
         // ── 车头双圈呼吸波纹 + 轨迹流光 ──
         overlay?.pulsePhase = t / 1.1
@@ -1585,8 +1594,13 @@ final class ReplayEngine: NSObject, ObservableObject, MKMapViewDelegate {
             let worldW = MKMapRect.world.size.width
             let visW: Double, dist: CGFloat
             if zoomCustom || pinchActive {
-                dist = map.camera.altitude
-                visW = fitSpanW * Double(dist) / max(fitAlt, 1e-9)
+                // 捏合自定义：读/写都用 centerCoordinateDistance（= fromDistance 同义量纲）。
+                // 不能用 altitude——altitude = distance × cos(pitch)（Apple 文档明示），
+                // pitch 35° 下读高度写距离每帧 ×0.82 连乘塌缩，镜头被吸到最小高度后钳死：
+                // 表现为「只能缩小不能放大、重播也不恢复」
+                let d = min(max(map.camera.centerCoordinateDistance, fitAlt * 0.5), fitAlt * 6.0)
+                dist = CGFloat(d)
+                visW = fitSpanW * d / max(fitAlt, 1e-9)
             } else {
                 let factor = Double(zoomFactors[min(zoomLevel, zoomFactors.count - 1)])
                 let cruiseW = min(fitSpanW * factor * (1 + speedK * 0.30), worldW / 32768.0)  // 2^15 = 32768 封顶
@@ -1635,7 +1649,16 @@ final class ReplayEngine: NSObject, ObservableObject, MKMapViewDelegate {
         // 车头标记走独立屏幕层：相机更新后再 convert，与底图/轨迹共用当前投影，逐帧只重绘小视图
         syncCarView(pulse: t / 1.1)
 
-        info = "动画 \(Int(progress*100))% · \(fmt(km)) / \(fmt(total))" + timeStr(min(i, pts.count-1))
+        // UI 发布限频 8Hz：animPct/curSpeedKmh/info 每 0.12s 才发布一次。
+        // 若逐帧发布（60Hz），整个回放页 body 每帧重算——展开层玻璃与胶囊按钮被
+        // 反复重建，点击/拖动手势被打断（表现为要点好几次才生效）；
+        // 相机、车头、轨迹渲染不走 @Published，仍逐帧，流畅度不受影响
+        if now - lastUIStamp >= 0.12 || t >= dur {
+            animPct = min(max(t / dur, 0), 1)
+            curSpeedKmh = speedAt(min(i, pts.count-1))
+            info = "动画 \(Int(progress*100))% · \(fmt(km)) / \(fmt(total))" + timeStr(min(i, pts.count-1))
+            lastUIStamp = now
+        }
         if t >= dur {
             stopAnim()
             animPct = 1
@@ -1766,19 +1789,14 @@ struct ReplayPlayer: View {
         }
         .overlay(alignment: .top) { titleBar }
         .overlay(alignment: .topTrailing) {
-            // 右上角竖排：指南针（官方 MKCompassButton，36×36 与标题胶囊同高）+ 速度卡在下方，
-            // 互不遮挡；原生 showsCompass 已关，避免系统指南针和悬浮层打架
-            VStack(alignment: .trailing, spacing: 8) {
-                CompassHost(engine: engine)   // 44×44 标准 iOS 控件尺寸（默认玻璃底，不套外圈——套了就是双层）
-                    .frame(width: 44, height: 44)
-                if (engine.animating || engine.playing), engine.curSpeedKmh >= 0 {
-                    SpeedCard(kmh: engine.curSpeedKmh)
-                        .transition(.scale(scale: 0.6).combined(with: .opacity))
-                }
+            // 速度卡：标题行下方右侧（标题行内已是 返回键|标题胶囊|指南针 同一水平线）
+            if (engine.animating || engine.playing), engine.curSpeedKmh >= 0 {
+                SpeedCard(kmh: engine.curSpeedKmh)
+                    .padding(.top, 58).padding(.trailing, 12)   // 6(行顶距)+44(行高)+8(间隙)
+                    .transition(.scale(scale: 0.6).combined(with: .opacity))
             }
-            .padding(.top, 6).padding(.trailing, 12)
-            .animation(.spring(response: 0.35, dampingFraction: 0.8), value: engine.animating || engine.playing)
         }
+        .animation(.spring(response: 0.35, dampingFraction: 0.8), value: engine.animating || engine.playing)
         .onAppear { engine.applySystemMode(colorScheme == .dark) }
         .onChange(of: colorScheme) { scheme in engine.applySystemMode(scheme == .dark) }
     }
@@ -1792,70 +1810,37 @@ struct ReplayPlayer: View {
                         .font(.system(size: 15, weight: .bold))
                         .foregroundStyle(.primary)
                         .frame(width: 44, height: 44)
-                        .glassEffect(.regular, in: Circle())
+                        .contentShape(Circle())
                 }
                 .buttonStyle(.plain)
+                // 玻璃必须套在 Button 外层（容器），不能套在 label 里——
+                // glassEffect 在 label 内部时效果视图叠在图标上方参与命中测试，
+                // 点击被玻璃层吞掉（返回键无效的病根）；外层套法玻璃在按钮下层，触摸直达手势
+                .glassEffect(.regular, in: Circle())
             } else {
                 Color.clear.frame(width: 44, height: 44)
             }
             Spacer()
             titlePill
             Spacer()
-            Color.clear.frame(width: 44, height: 44)   // 右侧配重与返回键对称，胶囊真正居中
+            // 右侧：指南针与返回键同一水平线（44×44 同尺寸，原生自带玻璃底不套外圈）
+            CompassHost(engine: engine)
+                .frame(width: 44, height: 44)
         }
         .padding(.horizontal, 12)
         .padding(.top, 6)
     }
 
     private var titlePill: some View {
-        VStack(alignment: .leading, spacing: 3) {
-            // 第 1 行：日期（不带时刻）
-            HStack(spacing: 6) {
-                Circle().fill(catColor).frame(width: 8, height: 8)
-                Text(parsedMeta.date ?? "轨迹")
-                    .font(.system(size: 12, weight: .semibold))
-                    .foregroundStyle(catColor)
-            }
-            // 第 2 行：起点 → 终点（自动换行，不截断）
-            Text(routeLine)
-                .font(.footnote.weight(.semibold))
-                .lineLimit(nil)
-                .fixedSize(horizontal: false, vertical: true)
-            // 第 3 行：起止时间 · 距离 · 点数
+        HStack(spacing: 7) {
+            Circle().fill(catColor).frame(width: 7, height: 7)
             Text(metaLine)
-                .font(.system(size: 10))
-                .foregroundStyle(.secondary)
+                .font(.system(.footnote, design: .monospaced).weight(.semibold))
+                .monospacedDigit()
         }
         .padding(.horizontal, 14).padding(.vertical, 9)
-        .glassEffect(.regular, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
-        .overlay(RoundedRectangle(cornerRadius: 16, style: .continuous)
-            .strokeBorder(catColor.opacity(0.35), lineWidth: 1))
-    }
-
-    /// 文件名解析：日期 / 起点 / 终点
-    /// 样例名："[导航]2023-05-15 08_52 浙江省杭州市滨江区滨安路20号 → 萧山区紫橙国际创新中心(萧邮路东).gpx"
-    private var parsedMeta: (date: String?, start: String?, end: String?) {
-        var n = track.name
-        if let r = n.range(of: #"^\[[^\]]+\]"#, options: .regularExpression) { n.removeSubrange(r) }
-        if n.hasSuffix(".gpx") { n.removeLast(4) }
-        var date: String?
-        if let r = n.range(of: #"^\d{4}-\d{2}-\d{2}"#, options: .regularExpression) {
-            date = String(n[r]); n.removeSubrange(r)
-        }
-        n = n.trimmingCharacters(in: .whitespaces)
-        if let r = n.range(of: #"^\d{2}_\d{2}\s*"#, options: .regularExpression) { n.removeSubrange(r) }
-        var start: String?, end: String?
-        if let r = n.range(of: "→") {
-            start = String(n[..<r.lowerBound]).trimmingCharacters(in: .whitespaces)
-            end = String(n[r.upperBound...]).trimmingCharacters(in: .whitespaces)
-        }
-        return (date, start, end)
-    }
-
-    private var routeLine: String {
-        let m = parsedMeta
-        if let s = m.start, let e = m.end { return "\(s) → \(e)" }
-        return cleanName
+        .glassEffect(.regular, in: Capsule())
+        .overlay(Capsule().strokeBorder(catColor.opacity(0.35), lineWidth: 1))
     }
 
     /// 第 3 行：起止时间取轨迹点真实时间戳；缺时间戳时回退文件名里的出发时刻
@@ -1902,7 +1887,7 @@ struct ReplayPlayer: View {
                         .transition(.opacity.combined(with: .scale(scale: 0.96, anchor: .bottom)))
                 }
                 controlBar
-                    .padding(.horizontal, 14).padding(.vertical, 12)
+                    .padding(.horizontal, 16).padding(.vertical, 16)
                     .glassEffect(.regular, in: RoundedRectangle(cornerRadius: panelGlassRadius, style: .continuous))
             }
         }
@@ -1916,20 +1901,23 @@ struct ReplayPlayer: View {
     }
 
     // ── 主控条：大圆播放钮 + 动画钮 + 可拖进度条 + 百分比 + 展开钮 ──
+    // 常驻条按拇指操作标准加大：圆钮 46pt（≥44 命中区）、图标 +3、行高 +8，捏握不误触
     private var controlBar: some View {
-        HStack(spacing: 12) {
+        HStack(spacing: 14) {
             Button { engine.togglePrimary() } label: {
                 Image(systemName: isRunning ? "pause.fill" : "play.fill")
-                    .font(.system(size: 15, weight: .bold)).foregroundStyle(.white)
-                    .frame(width: 36, height: 36)
+                    .font(.system(size: 18, weight: .bold)).foregroundStyle(.white)
+                    .frame(width: 46, height: 46)
                     .background(Circle().fill(Color(kBlue)))
+                    .contentShape(Circle())
             }
             .buttonStyle(.plain)
             Button { engine.toggleAnim() } label: {
                 Image(systemName: engine.animating ? "stop.fill" : "car.side.fill")
-                    .font(.system(size: 14, weight: .bold)).foregroundStyle(.white)
-                    .frame(width: 36, height: 36)
+                    .font(.system(size: 17, weight: .bold)).foregroundStyle(.white)
+                    .frame(width: 46, height: 46)
                     .background(Circle().fill(Color(kOrange)))
+                    .contentShape(Circle())
             }
             .buttonStyle(.plain)
             Slider(value: Binding(
@@ -1943,17 +1931,17 @@ struct ReplayPlayer: View {
             .disabled(!engine.animating)
             Text(engine.animating || engine.animPct > 0
                  ? "\(Int((scrubbing ? scrubPct : engine.animPct) * 100))%" : "待机")
-                .font(.system(.caption2, design: .monospaced))
+                .font(.system(.caption, design: .monospaced))
                 .foregroundStyle(.secondary)
                 .minimumScaleFactor(0.6)
-                .frame(width: 44, alignment: .trailing)
+                .frame(width: 52, alignment: .trailing)
             Button {
                 withAnimation(.spring(response: 0.3, dampingFraction: 0.85)) { expanded.toggle() }
             } label: {
                 Image(systemName: expanded ? "chevron.down.circle.fill" : "slider.horizontal.3")
-                    .font(.system(size: 20, weight: .medium))
+                    .font(.system(size: 24, weight: .medium))
                     .foregroundStyle(.secondary)
-                    .frame(width: 44, height: 36)
+                    .frame(width: 48, height: 46)
                     .contentShape(Rectangle())   // 整框可点，图标小时热区不打折
             }
             .buttonStyle(.plain)
@@ -2039,13 +2027,15 @@ struct ReplayPlayer: View {
             Text(t).font(.caption).foregroundStyle(on ? .white : .primary)
                 .padding(.horizontal, 11).padding(.vertical, 6)
                 .background {
-                    // 全液态玻璃：未选中态走 .glassEffect 圆胶囊；选中态保留分类实色（状态色必须实色才醒目）
+                    // 选中态保留分类实色；未选中态用轻透填充——玻璃面板内不再嵌套 per-chip
+                    // glassEffect（玻璃容器内套玻璃层每帧重挂命中层，点击会被吞）
                     if on {
                         Capsule().fill(Color(onColor))
                     } else {
-                        Color.clear.glassEffect(.regular, in: Capsule())
+                        Capsule().fill(Color.primary.opacity(0.10))
                     }
                 }
+                .contentShape(Capsule())   // 整个胶囊可点，文字外热区不打折
         }
         .buttonStyle(.plain)
     }
@@ -2068,30 +2058,30 @@ struct SpeedCard: View {
     }
 
     var body: some View {
-        VStack(spacing: 7) {
-            HStack(alignment: .firstTextBaseline, spacing: 4) {
+        VStack(spacing: 5) {
+            HStack(alignment: .firstTextBaseline, spacing: 3) {
                 Text("\(kmh)")
-                    .font(.system(size: 30, weight: .heavy, design: .rounded))
+                    .font(.system(size: 21, weight: .heavy, design: .rounded))
                     .monospacedDigit()
                     .foregroundStyle(tint)
                 Text("km/h")
-                    .font(.caption2).bold()
+                    .font(.system(size: 9, weight: .bold))
                     .foregroundStyle(.secondary)
             }
             .frame(maxWidth: .infinity, alignment: .center)   // 数字在卡内水平居中
             GeometryReader { geo in
                 ZStack(alignment: .leading) {
-                    Capsule().fill(Color(.systemGray4)).frame(height: 4)
+                    Capsule().fill(Color(.systemGray4)).frame(height: 3)
                     Capsule().fill(tint)
-                        .frame(width: max(4, geo.size.width * CGFloat(min(Double(kmh) / 120.0, 1.0))), height: 4)
+                        .frame(width: max(4, geo.size.width * CGFloat(min(Double(kmh) / 120.0, 1.0))), height: 3)
                 }
             }
-            .frame(height: 4)
+            .frame(height: 3)
         }
-        .frame(width: 132)   // 定宽收口：GeometryReader 是贪婪组件，不定宽会撑满整个 overlay 提案宽度
-        .padding(.horizontal, 12).padding(.vertical, 10)
-        .glassEffect(.regular, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
-        .overlay(RoundedRectangle(cornerRadius: 16, style: .continuous).strokeBorder(tint.opacity(0.4), lineWidth: 1.2))
+        .frame(width: 92)   // 定宽收口：GeometryReader 是贪婪组件，不定宽会撑满整个 overlay 提案宽度
+        .padding(.horizontal, 9).padding(.vertical, 7)
+        .glassEffect(.regular, in: RoundedRectangle(cornerRadius: 13, style: .continuous))
+        .overlay(RoundedRectangle(cornerRadius: 13, style: .continuous).strokeBorder(tint.opacity(0.4), lineWidth: 1.2))
     }
 }
 
@@ -2345,6 +2335,13 @@ struct AllTracksMap: UIViewRepresentable {
         let co = context.coordinator
         // 数据没变（段数 + 版本都一致）→ 不动地图，杜绝无谓重绘
         if co.builtCount == loader.groups.count && co.lastRevision == loader.revision { return }
+        // 渐进加载期间换装限频 0.4s：缓存回放/后台扫描每批追加都会触发本方法，
+        // 若每批都 removeOverlays+重建全部 MKMultiPolyline+重算 bounding union，
+        // 707 段要全量换装 ~9 次（一次比一次重）——开屏卡顿主源之二。
+        // 加载结束（loading=false）必做最终换装，进度由 HUD 文本呈现
+        let now = CACurrentMediaTime()
+        if loader.loading && now - co.lastBuild < 0.4 { return }
+        co.lastBuild = now
         co.lastRevision = loader.revision
         co.builtCount = loader.groups.count
         // 全量换装：把几百条散线合并成每分类一条 MKMultiPolyline
@@ -2372,6 +2369,7 @@ struct AllTracksMap: UIViewRepresentable {
         var catMap: [ObjectIdentifier: String] = [:]
         var lastRevision = -1
         var builtCount = -1
+        var lastBuild: CFTimeInterval = 0   // 换装限频时间戳（渐进加载期间 0.4s 一次）
         func mapView(_ mapView: MKMapView, rendererFor overlay: MKOverlay) -> MKOverlayRenderer {
             if let mp = overlay as? MKMultiPolyline {
                 let r = MKMultiPolylineRenderer(multiPolyline: mp)
