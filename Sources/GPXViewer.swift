@@ -451,7 +451,9 @@ struct GPXPlayerView: View {
                         }
                     }
                     .padding(10)
-                    .background(Color(.systemGray6))
+                    .background {
+                        Color.clear.glassEffect(.regular, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                    }
                     .clipShape(RoundedRectangle(cornerRadius: 10))
                     .padding(.horizontal, 12)
                     .padding(.top, 8)
@@ -1762,6 +1764,7 @@ struct ReplayPlayer: View {
             VStack(alignment: .trailing, spacing: 8) {
                 CompassHost(engine: engine)
                     .frame(width: 36, height: 36)
+                    .glassEffect(.regular, in: Circle())   // MKCompassButton 单独渲染无玻璃底，套同款圆玻璃与返回钮统一
                 if (engine.animating || engine.playing), engine.curSpeedKmh >= 0 {
                     SpeedCard(kmh: engine.curSpeedKmh)
                         .transition(.scale(scale: 0.6).combined(with: .opacity))
@@ -1782,12 +1785,12 @@ struct ReplayPlayer: View {
                     Image(systemName: "chevron.left")
                         .font(.system(size: 15, weight: .bold))
                         .foregroundStyle(.primary)
-                        .frame(width: 34, height: 34)
+                        .frame(width: 36, height: 36)
                         .glassEffect(.regular, in: Circle())
                 }
                 .buttonStyle(.plain)
             } else {
-                Color.clear.frame(width: 34, height: 34)
+                Color.clear.frame(width: 36, height: 36)
             }
             Spacer()
             titlePill
@@ -1813,7 +1816,6 @@ struct ReplayPlayer: View {
         .padding(.horizontal, 13).padding(.vertical, 7)
         .glassEffect(.regular, in: Capsule())
         .overlay(Capsule().strokeBorder(catColor.opacity(0.35), lineWidth: 1))
-        .frame(maxWidth: 260)
     }
 
     private var catColor: Color {
@@ -1981,7 +1983,14 @@ struct ReplayPlayer: View {
         Button(action: action) {
             Text(t).font(.caption).foregroundStyle(on ? .white : .primary)
                 .padding(.horizontal, 11).padding(.vertical, 6)
-                .background(on ? Color(onColor) : Color(.systemGray5)).clipShape(Capsule())
+                .background {
+                    // 全液态玻璃：未选中态走 .glassEffect 圆胶囊；选中态保留分类实色（状态色必须实色才醒目）
+                    if on {
+                        Capsule().fill(Color(onColor))
+                    } else {
+                        Color.clear.glassEffect(.regular, in: Capsule())
+                    }
+                }
         }
         .buttonStyle(.plain)
     }
@@ -2007,13 +2016,14 @@ struct SpeedCard: View {
         VStack(spacing: 7) {
             HStack(alignment: .firstTextBaseline, spacing: 4) {
                 Text("\(kmh)")
-                    .font(.system(size: 34, weight: .heavy, design: .rounded))
+                    .font(.system(size: 30, weight: .heavy, design: .rounded))
                     .monospacedDigit()
                     .foregroundStyle(tint)
                 Text("km/h")
                     .font(.caption2).bold()
                     .foregroundStyle(.secondary)
             }
+            .frame(maxWidth: .infinity, alignment: .center)   // 数字在卡内水平居中
             GeometryReader { geo in
                 ZStack(alignment: .leading) {
                     Capsule().fill(Color(.systemGray4)).frame(height: 4)
@@ -2023,7 +2033,8 @@ struct SpeedCard: View {
             }
             .frame(height: 4)
         }
-        .padding(.horizontal, 14).padding(.vertical, 10)
+        .frame(width: 132)   // 定宽收口：GeometryReader 是贪婪组件，不定宽会撑满整个 overlay 提案宽度
+        .padding(.horizontal, 12).padding(.vertical, 10)
         .glassEffect(.regular, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
         .overlay(RoundedRectangle(cornerRadius: 16, style: .continuous).strokeBorder(tint.opacity(0.4), lineWidth: 1.2))
     }
