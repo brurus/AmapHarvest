@@ -826,7 +826,7 @@ final class ReplayEngine: NSObject, ObservableObject, MKMapViewDelegate {
     private static let jumpSpeed = 60.0             // 速度上限：60m/s = 216km/h，超过视为瞬移
     private static let jumpFallback = 5000.0        // 无时间戳兜底：5km 以上视为瞬移
 
-    private weak var map: MKMapView?
+    private(set) weak var map: MKMapView?
     private var overlay: TraceOverlay?
     private var renderer: TraceRenderer?
     weak var carView: CarMarkerView?               // 车头绘制层（annotation view 内嵌，引擎只改样式/波纹）
@@ -1691,6 +1691,7 @@ struct MapViewHost: UIViewRepresentable {
     func makeUIView(context: Context) -> MKMapView {
         let m = MKMapView()
         m.showsScale = false
+        m.showsCompass = false   // 原生指南针钉在地图右上角、尺寸固定不可调，改用 MKCompassButton 由布局层统一排布
         // 车头标记 = MKAnnotation + 固定 160×160 pt 视图：
         // MapKit 逐帧跟踪坐标（拖动/缩放/相机动画同帧渲染，钉死地面坐标无闪烁），
         // 固定 pt 尺寸 → 不随缩放/俯仰变形
@@ -1705,6 +1706,35 @@ struct MapViewHost: UIViewRepresentable {
         return m
     }
     func updateUIView(_: MKMapView, context: Context) {}
+}
+
+/// 官方指南针按钮（MKCompassButton）：外框尺寸跟随布局层（与标题胶囊同高 36pt），
+/// 旋转交互仍直接作用于绑定的 MKMapView；engine.map 就绪后自动挂载
+struct CompassHost: UIViewRepresentable {
+    let engine: ReplayEngine
+
+    func makeUIView(context: Context) -> UIView {
+        let host = UIView()
+        host.backgroundColor = .clear
+        rebuild(in: host)
+        return host
+    }
+    func updateUIView(_ host: UIView, context: Context) {
+        rebuild(in: host)
+    }
+    private func rebuild(in host: UIView) {
+        guard let m = engine.map, host.subviews.isEmpty else { return }
+        let btn = MKCompassButton(mapView: m)
+        btn.compassVisibility = .visible
+        btn.translatesAutoresizingMaskIntoConstraints = false
+        host.addSubview(btn)
+        NSLayoutConstraint.activate([
+            btn.topAnchor.constraint(equalTo: host.topAnchor),
+            btn.bottomAnchor.constraint(equalTo: host.bottomAnchor),
+            btn.leadingAnchor.constraint(equalTo: host.leadingAnchor),
+            btn.trailingAnchor.constraint(equalTo: host.trailingAnchor),
+        ])
+    }
 }
 
 /// 风格选择：标准地图 / 卫星影像
@@ -1723,18 +1753,23 @@ struct ReplayPlayer: View {
     var body: some View {
         ZStack(alignment: .bottom) {
             MapViewHost(engine: engine, track: track).ignoresSafeArea()
-            hud.padding(.horizontal, 10).padding(.bottom, 10)
+            hud.padding(.horizontal, 14).padding(.bottom, 26)
         }
         .overlay(alignment: .top) { titleBar }
         .overlay(alignment: .topTrailing) {
-            // 高德导航风格实时速度卡：悬浮在地图右上角，不挤 HUD，一眼可见
-            if (engine.animating || engine.playing), engine.curSpeedKmh >= 0 {
-                SpeedCard(kmh: engine.curSpeedKmh)
-                    .padding(.top, 54).padding(.trailing, 12)   // 让出顶部标题胶囊行
-                    .transition(.scale(scale: 0.6).combined(with: .opacity))
+            // 右上角竖排：指南针（官方 MKCompassButton，36×36 与标题胶囊同高）+ 速度卡在下方，
+            // 互不遮挡；原生 showsCompass 已关，避免系统指南针和悬浮层打架
+            VStack(alignment: .trailing, spacing: 8) {
+                CompassHost(engine: engine)
+                    .frame(width: 36, height: 36)
+                if (engine.animating || engine.playing), engine.curSpeedKmh >= 0 {
+                    SpeedCard(kmh: engine.curSpeedKmh)
+                        .transition(.scale(scale: 0.6).combined(with: .opacity))
+                }
             }
+            .padding(.top, 6).padding(.trailing, 12)
+            .animation(.spring(response: 0.35, dampingFraction: 0.8), value: engine.animating || engine.playing)
         }
-        .animation(.spring(response: 0.35, dampingFraction: 0.8), value: engine.animating || engine.playing)
         .onAppear { engine.applySystemMode(colorScheme == .dark) }
         .onChange(of: colorScheme) { scheme in engine.applySystemMode(scheme == .dark) }
     }
@@ -1748,8 +1783,7 @@ struct ReplayPlayer: View {
                         .font(.system(size: 15, weight: .bold))
                         .foregroundStyle(.primary)
                         .frame(width: 34, height: 34)
-                        .background(.regularMaterial, in: Circle())
-                        .shadow(color: .black.opacity(0.12), radius: 4, y: 1)
+                        .glassEffect(.regular, in: Circle())
                 }
                 .buttonStyle(.plain)
             } else {
@@ -1777,9 +1811,8 @@ struct ReplayPlayer: View {
             }
         }
         .padding(.horizontal, 13).padding(.vertical, 7)
-        .background(.regularMaterial, in: Capsule())
+        .glassEffect(.regular, in: Capsule())
         .overlay(Capsule().strokeBorder(catColor.opacity(0.35), lineWidth: 1))
-        .shadow(color: .black.opacity(0.10), radius: 4, y: 1)
         .frame(maxWidth: 260)
     }
 
@@ -1798,31 +1831,31 @@ struct ReplayPlayer: View {
     }
 
     private var hud: some View {
-        // Liquid Glass 原生形态：展开层与主控条各自独立成玻璃形状（都用 .interactive() 变体），
-        // 由 GlassEffectContainer 统一做出现/消失的形态过渡——单形状被迫长高的裁剪坑不存在了。
-        // 主控条底部圆角 = 屏幕物理圆角 - 边距，与屏幕底部圆角同心贴合（自适应各机型）
+        // Liquid Glass 原生形态：展开层与主控条各自独立成玻璃形状；
+        // 用普通 .regular（不用 .interactive()）：interactive 的玻璃层自己参与命中测试并渲染
+        // 按压高光——按下时会出现与玻璃边框错位的阴影、且首触被玻璃层吞掉（按钮要按 2~3 次才生效）；
+        // 普通 .regular 是纯背景效果，按钮走 SwiftUI 原生命中，触控一次即达、无按压阴影
         GlassEffectContainer(spacing: 10) {
             VStack(spacing: 10) {
                 if expanded {
                     detailPanel
                         .padding(12)
                         .padding(.horizontal, 8)
-                        .glassEffect(.regular.interactive(), in: RoundedRectangle(cornerRadius: 22, style: .continuous))
+                        .glassEffect(.regular, in: RoundedRectangle(cornerRadius: 22, style: .continuous))
                         .transition(.opacity.combined(with: .scale(scale: 0.96, anchor: .bottom)))
                 }
                 controlBar
                     .padding(.horizontal, 14).padding(.vertical, 12)
-                    .glassEffect(.regular.interactive(), in: RoundedRectangle(cornerRadius: panelGlassRadius, style: .continuous))
+                    .glassEffect(.regular, in: RoundedRectangle(cornerRadius: panelGlassRadius, style: .continuous))
             }
         }
     }
 
-    /// 面板圆角：四周统一 = 屏幕物理圆角 − 10（四周等距内缩 10pt 时两弧圆心重合），
-    /// iOS 27 悬浮面板规范形态——四角同径大圆角，不再是顶小底大的鼓形；
-    /// 读不到屏幕圆角（SE/Home 键机型）时回退 26
+    /// 面板圆角：四周统一 = 屏幕物理圆角 − 14（水平 14 / 底部 26，以底弧为基准同心），
+    /// 面板整体上移避开 Home 条；读不到屏幕圆角（SE/Home 键机型）时回退 26
     private var panelGlassRadius: CGFloat {
         let screenR = UIScreen.main.displayCornerRadius
-        return screenR > 0 ? max(20, screenR - 10) : 26
+        return screenR > 0 ? max(20, screenR - 14) : 26
     }
 
     // ── 主控条：大圆播放钮 + 动画钮 + 可拖进度条 + 百分比 + 展开钮 ──
@@ -1991,9 +2024,8 @@ struct SpeedCard: View {
             .frame(height: 4)
         }
         .padding(.horizontal, 14).padding(.vertical, 10)
-        .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+        .glassEffect(.regular, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
         .overlay(RoundedRectangle(cornerRadius: 16, style: .continuous).strokeBorder(tint.opacity(0.4), lineWidth: 1.2))
-        .shadow(color: .black.opacity(0.15), radius: 6, y: 2)
     }
 }
 
