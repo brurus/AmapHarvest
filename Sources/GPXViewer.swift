@@ -1710,21 +1710,27 @@ struct MapViewHost: UIViewRepresentable {
     func updateUIView(_: MKMapView, context: Context) {}
 }
 
-/// 官方指南针按钮（MKCompassButton）：外框尺寸跟随布局层（与标题胶囊同高 36pt），
-/// 旋转交互仍直接作用于绑定的 MKMapView；engine.map 就绪后自动挂载
+/// 官方指南针按钮（MKCompassButton）：自带原生液态玻璃底（iOS 26+），外面不能再套玻璃——
+/// 双层玻璃就是"两层"的病根；尺寸用默认大小，外框只做承载并透传按钮固有尺寸给 SwiftUI
 struct CompassHost: UIViewRepresentable {
     let engine: ReplayEngine
 
-    func makeUIView(context: Context) -> UIView {
-        let host = UIView()
+    final class HostView: UIView {
+        override var intrinsicContentSize: CGSize {
+            subviews.first?.intrinsicContentSize ?? super.intrinsicContentSize
+        }
+    }
+
+    func makeUIView(context: Context) -> HostView {
+        let host = HostView()
         host.backgroundColor = .clear
         rebuild(in: host)
         return host
     }
-    func updateUIView(_ host: UIView, context: Context) {
+    func updateUIView(_ host: HostView, context: Context) {
         rebuild(in: host)
     }
-    private func rebuild(in host: UIView) {
+    private func rebuild(in host: HostView) {
         guard let m = engine.map, host.subviews.isEmpty else { return }
         let btn = MKCompassButton(mapView: m)
         btn.compassVisibility = .visible
@@ -1736,6 +1742,7 @@ struct CompassHost: UIViewRepresentable {
             btn.leadingAnchor.constraint(equalTo: host.leadingAnchor),
             btn.trailingAnchor.constraint(equalTo: host.trailingAnchor),
         ])
+        host.invalidateIntrinsicContentSize()
     }
 }
 
@@ -1762,9 +1769,8 @@ struct ReplayPlayer: View {
             // 右上角竖排：指南针（官方 MKCompassButton，36×36 与标题胶囊同高）+ 速度卡在下方，
             // 互不遮挡；原生 showsCompass 已关，避免系统指南针和悬浮层打架
             VStack(alignment: .trailing, spacing: 8) {
-                CompassHost(engine: engine)
-                    .frame(width: 36, height: 36)
-                    .glassEffect(.regular, in: Circle())   // MKCompassButton 单独渲染无玻璃底，套同款圆玻璃与返回钮统一
+                CompassHost(engine: engine)   // 44×44 标准 iOS 控件尺寸（默认玻璃底，不套外圈——套了就是双层）
+                    .frame(width: 44, height: 44)
                 if (engine.animating || engine.playing), engine.curSpeedKmh >= 0 {
                     SpeedCard(kmh: engine.curSpeedKmh)
                         .transition(.scale(scale: 0.6).combined(with: .opacity))
@@ -1785,37 +1791,86 @@ struct ReplayPlayer: View {
                     Image(systemName: "chevron.left")
                         .font(.system(size: 15, weight: .bold))
                         .foregroundStyle(.primary)
-                        .frame(width: 36, height: 36)
+                        .frame(width: 44, height: 44)
                         .glassEffect(.regular, in: Circle())
                 }
                 .buttonStyle(.plain)
             } else {
-                Color.clear.frame(width: 36, height: 36)
+                Color.clear.frame(width: 44, height: 44)
             }
             Spacer()
             titlePill
             Spacer()
-            Color.clear.frame(width: 34, height: 34)   // 右侧配重，标题严格居中
+            Color.clear.frame(width: 44, height: 44)   // 右侧配重与返回键对称，胶囊真正居中
         }
         .padding(.horizontal, 12)
         .padding(.top, 6)
     }
 
     private var titlePill: some View {
-        HStack(spacing: 8) {
-            Circle().fill(catColor).frame(width: 8, height: 8)
-            VStack(alignment: .leading, spacing: 1) {
-                Text(cleanName)
-                    .font(.footnote.weight(.semibold))
-                    .lineLimit(1)
-                    .truncationMode(.middle)
-                Text("\(track.points.count) 点 · \(String(format: "%.1f", track.distance/1000)) km")
-                    .font(.system(size: 10)).foregroundStyle(.secondary)
+        VStack(alignment: .leading, spacing: 3) {
+            // 第 1 行：日期（不带时刻）
+            HStack(spacing: 6) {
+                Circle().fill(catColor).frame(width: 8, height: 8)
+                Text(parsedMeta.date ?? "轨迹")
+                    .font(.system(size: 12, weight: .semibold))
+                    .foregroundStyle(catColor)
             }
+            // 第 2 行：起点 → 终点（自动换行，不截断）
+            Text(routeLine)
+                .font(.footnote.weight(.semibold))
+                .lineLimit(nil)
+                .fixedSize(horizontal: false, vertical: true)
+            // 第 3 行：起止时间 · 距离 · 点数
+            Text(metaLine)
+                .font(.system(size: 10))
+                .foregroundStyle(.secondary)
         }
-        .padding(.horizontal, 13).padding(.vertical, 7)
-        .glassEffect(.regular, in: Capsule())
-        .overlay(Capsule().strokeBorder(catColor.opacity(0.35), lineWidth: 1))
+        .padding(.horizontal, 14).padding(.vertical, 9)
+        .glassEffect(.regular, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+        .overlay(RoundedRectangle(cornerRadius: 16, style: .continuous)
+            .strokeBorder(catColor.opacity(0.35), lineWidth: 1))
+    }
+
+    /// 文件名解析：日期 / 起点 / 终点
+    /// 样例名："[导航]2023-05-15 08_52 浙江省杭州市滨江区滨安路20号 → 萧山区紫橙国际创新中心(萧邮路东).gpx"
+    private var parsedMeta: (date: String?, start: String?, end: String?) {
+        var n = track.name
+        if let r = n.range(of: #"^\[[^\]]+\]"#, options: .regularExpression) { n.removeSubrange(r) }
+        if n.hasSuffix(".gpx") { n.removeLast(4) }
+        var date: String?
+        if let r = n.range(of: #"^\d{4}-\d{2}-\d{2}"#, options: .regularExpression) {
+            date = String(n[r]); n.removeSubrange(r)
+        }
+        n = n.trimmingCharacters(in: .whitespaces)
+        if let r = n.range(of: #"^\d{2}_\d{2}\s*"#, options: .regularExpression) { n.removeSubrange(r) }
+        var start: String?, end: String?
+        if let r = n.range(of: "→") {
+            start = String(n[..<r.lowerBound]).trimmingCharacters(in: .whitespaces)
+            end = String(n[r.upperBound...]).trimmingCharacters(in: .whitespaces)
+        }
+        return (date, start, end)
+    }
+
+    private var routeLine: String {
+        let m = parsedMeta
+        if let s = m.start, let e = m.end { return "\(s) → \(e)" }
+        return cleanName
+    }
+
+    /// 第 3 行：起止时间取轨迹点真实时间戳；缺时间戳时回退文件名里的出发时刻
+    private var metaLine: String {
+        let df = DateFormatter()
+        df.dateFormat = "HH:mm"
+        var parts: [String] = []
+        let ts = track.points.compactMap(\.time)
+        if let f = ts.first, let l = ts.last {
+            parts.append("\(df.string(from: f)) → \(df.string(from: l))")
+        } else if let r = track.name.range(of: #"(\d{2})_(\d{2})"#, options: .regularExpression) {
+            parts.append(track.name[r].replacingOccurrences(of: "_", with: ":") + " 起")
+        }
+        parts.append(String(format: "%.1f", track.distance / 1000) + " km")
+        return parts.joined(separator: " · ")
     }
 
     private var catColor: Color {
