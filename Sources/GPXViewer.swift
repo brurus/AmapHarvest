@@ -245,30 +245,21 @@ struct GPXListView: View {
                         .foregroundStyle(.secondary).multilineTextAlignment(.center)
                 }
             } else {
-                VStack(spacing: 0) {
-                    // 分类统计条：让导航/巡航区分一眼可见
-                    HStack(spacing: 14) {
-                        statChip("导航", .blue)
-                        statChip("巡航", .orange)
-                        statChip("其他", Color(.systemGray))
-                        Spacer()
-                        Text("共 \(lib.files.count) 条").font(.caption2).foregroundStyle(.secondary)
-                    }
-                    .padding(.horizontal, 16).padding(.vertical, 8)
-                    List {
-                        ForEach(sections, id: \.cat) { sec in
-                            Section("\(sec.cat) · \(sec.files.count) 条") {
-                                ForEach(sec.files, id: \.self) { f in
-                                    trackRow(f)
-                                }
+                // 分类统计条已移除（单独占一行、与分组标题重复）；分类/条数由下方 Section 标题承载
+                List {
+                    ForEach(sections, id: \.cat) { sec in
+                        Section("\(sec.cat) · \(sec.files.count) 条") {
+                            ForEach(sec.files, id: \.self) { f in
+                                trackRow(f)
                             }
                         }
                     }
-                    .listStyle(.insetGrouped)
                 }
+                .listStyle(.insetGrouped)
             }
         }
         .navigationTitle("轨迹回放")
+        .navigationBarTitleDisplayMode(.inline)   // 标题钉在导航栏：默认 large 模式会随列表滚动下移
         .toolbar {
             ToolbarItem(placement: .topBarLeading) {
                 Button { showSettings = true } label: { Image(systemName: "gearshape") }
@@ -357,14 +348,6 @@ struct GPXListView: View {
 
     private func categoryColor(_ cat: String) -> Color {
         cat == "导航" ? .blue : cat == "巡航" ? .orange : Color(.systemGray)
-    }
-
-    private func statChip(_ cat: String, _ color: Color) -> some View {
-        let n = sections.first(where: { $0.cat == cat })?.files.count ?? 0
-        return HStack(spacing: 4) {
-            Circle().fill(color).frame(width: 7, height: 7)
-            Text("\(cat) \(n)").font(.caption2).foregroundStyle(.secondary)
-        }
     }
 
     private func fmtSize(_ u: URL) -> String {
@@ -1076,7 +1059,9 @@ final class ReplayEngine: NSObject, ObservableObject, MKMapViewDelegate {
     /// 中心变更包在 CATransaction（禁用隐式动画）里，闪烁根源消除。
     private func syncCarView(pulse: Double) {
         let st = ReplayStyles.theme(styleName)
-        if animating {
+        // 自定义缩放态：圆点已切回 annotation，走地面坐标通道（MapKit 同帧投影，
+        // 缩放/平移时钉死轨迹跟随地图）；屏幕层只在引擎驱动相机的动画态用。
+        if animating && !zoomCustom {
             if let map = map, let sl = carScreen {
                 CATransaction.begin()
                 CATransaction.setDisableActions(true)
@@ -1430,18 +1415,26 @@ final class ReplayEngine: NSObject, ObservableObject, MKMapViewDelegate {
         animating ? stopAnim() : startAnim()
     }
 
-    /// 视角档位：切回预设缩放（清除捏合自定义态）
+    /// 视角档位：切回预设缩放（清除捏合自定义态，引擎重新接管相机）
     func setZoomLevel(_ i: Int) {
         zoomLevel = i
         zoomCustom = false
         pinchActive = false
+        // 退出自定义：相机重新由引擎驱动，下一帧必须对齐车头当前位置（否则从用户捏合的旧中心跳变）
+        camCenterInit = false
+        if animating { useScreenCar() }
     }
 
-    /// 捏合手势回调：手势期间/之后引擎只写相机中心+俯角+朝向，缩放距离交还给用户
+    /// 捏合手势回调：自定义态把相机完全交还 MapKit 原生手势（放大/缩小/平移/旋转都自由）。
+    /// 旧实现每帧仍 setCamera 把 distance 读回钳位重写 → 打断捏合手势（放大回弹、只剩缩小有效），
+    /// 且圆点走屏幕层 subview 不随 MapKit 相机变换 → 缩放时圆点钉在屏幕上不跟地图。
+    /// 现在：引擎停止 setCamera；圆点切回 annotation 由 MapKit 按地面坐标同帧投影，缩放/平移钉死轨迹。
     func notifyPinch(active: Bool) {
         if active {
+            guard !pinchActive else { return }   // .changed 每帧重复触发，只切一次
             pinchActive = true
             zoomCustom = true
+            useAnnotationCar()
         } else {
             pinchActive = false
         }
@@ -1572,7 +1565,9 @@ final class ReplayEngine: NSObject, ObservableObject, MKMapViewDelegate {
         // ── 镜头贴地飞行（MapKit：可视宽度驱动缩放，相机距离随宽度线性推拉）──
         // 巡航：pitch 35° 俯视、可视宽度 = fit×4（约 -2 zoom，封顶 zoom15 等效）、bearing 跟随平滑航向；
         // 收尾：pull 缓动拉高回全景（pitch 30°、宽度/距离回到 fit、bearing 回基准）。
-        if let map = map {
+        // 自定义态（zoomCustom）：相机完全交还 MapKit 原生手势，引擎一个相机参数都不写——
+        // 否则每帧 setCamera 既打断捏合（放大回弹）又与手势争夺相机，圆点/视野都错乱。
+        if let map = map, !zoomCustom {
             let introK = easeOutCubic(min(t/introEnd, 1))             // 0→1 俯冲进入
             let pullK = easeInOutCubic(min(max((t-pullStart)/(pullEnd-pullStart),0),1)) // 0→1 拉高
             // 高速系数：倍速 2x 以内不补偿；4x 时为 1，用于视野/前视/平滑的强度调节
@@ -1603,7 +1598,10 @@ final class ReplayEngine: NSObject, ObservableObject, MKMapViewDelegate {
                 visW = fitSpanW * d / max(fitAlt, 1e-9)
             } else {
                 let factor = Double(zoomFactors[min(zoomLevel, zoomFactors.count - 1)])
-                let cruiseW = min(fitSpanW * factor * (1 + speedK * 0.30), worldW / 32768.0)  // 2^15 = 32768 封顶
+                // 封顶只防"缩到世界级"误操作：2^8=256 → worldW/256≈156km。
+                // 旧值 worldW/32768(zoom15≈1.2km) 太低：轨迹 fitSpanW 本身就近 1km，
+                // 概览×4 / 跟随×2 / 特写×1.15 全被压到同一个封顶 → 三档视觉完全一样（重复）。
+                let cruiseW = min(fitSpanW * factor * (1 + speedK * 0.30), worldW / 256.0)
                 visW = cruiseW + (fitSpanW - cruiseW) * pullK
                 dist = fitAlt * visW / max(fitSpanW, 1e-9)
             }
@@ -1787,16 +1785,22 @@ struct ReplayPlayer: View {
             MapViewHost(engine: engine, track: track).ignoresSafeArea()
             hud.padding(.horizontal, 14).padding(.bottom, 26)
         }
-        // 顶部悬浮条走 safeAreaInset：自动落在状态栏/灵动岛下方（Liquid Glass 规范，
-        // 悬浮玻璃条必须让开状态栏）；此前用 overlay + 外层 ignoresSafeArea 会贴到屏幕物理顶端
-        .safeAreaInset(edge: .top, spacing: 8) { titleBar }
-        .safeAreaInset(edge: .top, spacing: 8) { speedOverlay }
+        // 顶部悬浮条走单一 safeAreaInset：自动落在状态栏/灵动岛下方（Liquid Glass 规范）。
+        // 只能有一个 .top inset——两个叠加时后应用的会跑到更外侧（更靠上），
+        // 速度卡曾被顶到标题栏上方贴状态栏、压住指南针。速度卡改为标题栏同一容器内的
+        // 浮动 overlay（offset 不占布局高度），落在标题行下方右侧，不挤压地图也不压指南针。
+        .safeAreaInset(edge: .top, spacing: 8) {
+            ZStack(alignment: .top) {
+                titleBar
+                speedOverlay
+            }
+        }
         .animation(.spring(response: 0.35, dampingFraction: 0.8), value: engine.animating || engine.playing)
         .onAppear { engine.applySystemMode(colorScheme == .dark) }
         .onChange(of: colorScheme) { scheme in engine.applySystemMode(scheme == .dark) }
     }
 
-    // 速度卡：标题行下方右侧（safeAreaInset 保证与标题行同处安全区内、不压指南针）
+    // 速度卡：叠在标题栏容器内、浮动到标题行下方右侧（offset 54 = 标题行46 + 间隙8）
     private var speedOverlay: some View {
         HStack {
             Spacer()
@@ -1806,6 +1810,7 @@ struct ReplayPlayer: View {
             }
         }
         .padding(.trailing, 12)
+        .offset(y: 54)
     }
 
     // ── 顶部悬浮标题栏：玻璃返回圆钮 + 分类色点胶囊标题（替代系统导航栏）──
