@@ -1789,7 +1789,7 @@ struct ReplayPlayer: View {
         // 只能有一个 .top inset——两个叠加时后应用的会跑到更外侧（更靠上），
         // 速度卡曾被顶到标题栏上方贴状态栏、压住指南针。速度卡改为标题栏同一容器内的
         // 浮动 overlay（offset 不占布局高度），落在标题行下方右侧，不挤压地图也不压指南针。
-        .safeAreaInset(edge: .top, spacing: 8) {
+        .safeAreaInset(edge: .top, spacing: 16) {
             ZStack(alignment: .top) {
                 titleBar
                 speedOverlay
