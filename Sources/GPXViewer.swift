@@ -434,9 +434,9 @@ struct GPXPlayerView: View {
                     Text("解析中…").font(.footnote).foregroundStyle(.secondary)
                 }.frame(maxWidth: .infinity, maxHeight: .infinity)
             } else if let t = selected {
-                ReplayPlayer(track: t, onBack: { selected = nil }).ignoresSafeArea().id(t.name + "#\(t.points.count)")
+                ReplayPlayer(track: t, onBack: { selected = nil }).id(t.name + "#\(t.points.count)")
             } else if tracks.count == 1 {
-                ReplayPlayer(track: tracks[0], onBack: { dismiss() }).ignoresSafeArea().id(tracks[0].name)
+                ReplayPlayer(track: tracks[0], onBack: { dismiss() }).id(tracks[0].name)
             } else if tracks.isEmpty {
                 VStack(spacing: 8) {
                     Image(systemName: "exclamationmark.triangle").font(.system(size: 40)).foregroundStyle(.orange)
@@ -1787,18 +1787,25 @@ struct ReplayPlayer: View {
             MapViewHost(engine: engine, track: track).ignoresSafeArea()
             hud.padding(.horizontal, 14).padding(.bottom, 26)
         }
-        .overlay(alignment: .top) { titleBar }
-        .overlay(alignment: .topTrailing) {
-            // 速度卡：标题行下方右侧（标题行内已是 返回键|标题胶囊|指南针 同一水平线）
-            if (engine.animating || engine.playing), engine.curSpeedKmh >= 0 {
-                SpeedCard(kmh: engine.curSpeedKmh)
-                    .padding(.top, 58).padding(.trailing, 12)   // 6(行顶距)+44(行高)+8(间隙)
-                    .transition(.scale(scale: 0.6).combined(with: .opacity))
-            }
-        }
+        // 顶部悬浮条走 safeAreaInset：自动落在状态栏/灵动岛下方（Liquid Glass 规范，
+        // 悬浮玻璃条必须让开状态栏）；此前用 overlay + 外层 ignoresSafeArea 会贴到屏幕物理顶端
+        .safeAreaInset(edge: .top, spacing: 8) { titleBar }
+        .safeAreaInset(edge: .top, spacing: 8) { speedOverlay }
         .animation(.spring(response: 0.35, dampingFraction: 0.8), value: engine.animating || engine.playing)
         .onAppear { engine.applySystemMode(colorScheme == .dark) }
         .onChange(of: colorScheme) { scheme in engine.applySystemMode(scheme == .dark) }
+    }
+
+    // 速度卡：标题行下方右侧（safeAreaInset 保证与标题行同处安全区内、不压指南针）
+    private var speedOverlay: some View {
+        HStack {
+            Spacer()
+            if (engine.animating || engine.playing), engine.curSpeedKmh >= 0 {
+                SpeedCard(kmh: engine.curSpeedKmh)
+                    .transition(.scale(scale: 0.6).combined(with: .opacity))
+            }
+        }
+        .padding(.trailing, 12)
     }
 
     // ── 顶部悬浮标题栏：玻璃返回圆钮 + 分类色点胶囊标题（替代系统导航栏）──
@@ -1828,7 +1835,7 @@ struct ReplayPlayer: View {
                 .frame(width: 44, height: 44)
         }
         .padding(.horizontal, 12)
-        .padding(.top, 6)
+        .padding(.top, 2)   // 垂直位置由 safeAreaInset 管理（状态栏/灵动岛下方），这里只留呼吸空隙
     }
 
     private var titlePill: some View {
