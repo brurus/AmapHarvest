@@ -1744,15 +1744,19 @@ struct ReplayPlayer: View {
             MapViewHost(engine: engine, track: track).ignoresSafeArea()
             hud.padding(.horizontal, 14).padding(.bottom, 26)
         }
-        // 顶部悬浮条走单一 safeAreaInset：自动落在状态栏/灵动岛下方（Liquid Glass 规范）。
-        // 只能有一个 .top inset——两个叠加时后应用的会跑到更外侧（更靠上），
-        // 速度卡曾被顶到标题栏上方贴状态栏、压住指南针。速度卡改为标题栏同一容器内的
-        // 浮动 overlay（offset 不占布局高度），落在标题行下方右侧，不挤压地图也不压指南针。
-        .safeAreaInset(edge: .top, spacing: 24) {
+        // 顶部悬浮条走单一 safeAreaInset（顶部自定义栏的唯一官方 API）。
+        // 关键：safeAreaInset 的 spacing 只控制 content 与地图之间的间距，content 本身永远贴
+        // 安全区顶部——所以调 spacing 不会让标题栏下移，只会推地图。要让标题栏真正离开状态栏，
+        // 必须给 content 自身加 .padding(.top, 16)。这里 spacing 8 + content padding 16，
+        // 总占位与之前 spacing 24 相同，地图位置不变，但标题栏实际下移 16pt。
+        // 只能有一个 .top inset——两个叠加时后应用的会跑到更外侧（更靠上）。
+        // 速度卡是同一容器内的浮动 overlay（offset 不占布局高度），落在标题行下方右侧。
+        .safeAreaInset(edge: .top, spacing: 8) {
             ZStack(alignment: .top) {
                 titleBar
                 speedOverlay
             }
+            .padding(.top, 16)
         }
         .animation(.spring(response: 0.35, dampingFraction: 0.8), value: engine.animating || engine.playing)
         .onAppear { engine.applySystemMode(colorScheme == .dark) }
