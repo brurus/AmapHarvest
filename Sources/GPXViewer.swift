@@ -4,47 +4,6 @@ import QuartzCore
 import Combine
 import UniformTypeIdentifiers
 
-// MARK: - 屏幕物理圆角读取（私有 KVC，各机型 39~55pt 不等；读不到回退估算值）
-
-extension UIScreen {
-    /// 设备屏幕显示圆角（iPhone 15/16 Pro ≈55，标准机型 ≈47，X/mini ≈39）
-    /// 三级兜底：① KVC 私有键（部分系统仍可用）② 机型标识映射表（iOS 27 已移除私有键时的主通道）
-    /// ③ 按屏幕宽度启发式；SE/Home 键机型无圆角返回 0
-    var displayCornerRadius: CGFloat {
-        if let n = (try? value(forKey: "_displayCornerRadius")) as? CGFloat, n > 0 { return n }
-        var sysinfo = utsname()
-        uname(&sysinfo)
-        let machine = withUnsafeBytes(of: &sysinfo.machine) { raw in
-            String(cString: raw.baseAddress!.assumingMemoryBound(to: CChar.self))
-        }
-        let table: [String: CGFloat] = [
-            // X / XS / 11 Pro / 12 mini / 13 mini
-            "iPhone10,3": 39, "iPhone10,6": 39, "iPhone11,2": 39, "iPhone12,3": 39,
-            "iPhone13,1": 39, "iPhone14,4": 39,
-            // XR / XS Max / 11 / 11 Pro Max
-            "iPhone11,4": 41.5, "iPhone11,6": 41.5, "iPhone11,8": 41.5,
-            "iPhone12,1": 41.5, "iPhone12,5": 41.5,
-            // 12 / 12 Pro / 13 / 13 Pro / 14
-            "iPhone13,2": 47, "iPhone13,3": 47, "iPhone14,5": 47,
-            "iPhone14,7": 47,
-            // Pro Max / Plus 系
-            "iPhone13,4": 48.5, "iPhone14,2": 48.5, "iPhone14,8": 48.5, "iPhone15,5": 55,
-            // 14 Pro / 15 / 15 Pro / 16 / 17 全系
-            "iPhone15,2": 55, "iPhone15,3": 55, "iPhone15,4": 55,
-            "iPhone16,1": 55, "iPhone16,2": 55,
-            "iPhone17,1": 55, "iPhone17,2": 55, "iPhone17,3": 55, "iPhone17,4": 55,
-            "iPhone17,5": 55,
-        ]
-        if let r = table[machine] { return r }
-        // 未知新机型：按逻辑宽度启发式（>=400pt 全新大屏 55；390~399 标准 47；375~389 老款 39）
-        let w = UIScreen.main.bounds.width
-        if w >= 400 { return 55 }
-        if w >= 390 { return 47 }
-        if w >= 375 { return 39 }
-        return 0
-    }
-}
-
 // MARK: - GPX 文件列表 + 回放页
 
 enum GPXDir {
@@ -1789,7 +1748,7 @@ struct ReplayPlayer: View {
         // 只能有一个 .top inset——两个叠加时后应用的会跑到更外侧（更靠上），
         // 速度卡曾被顶到标题栏上方贴状态栏、压住指南针。速度卡改为标题栏同一容器内的
         // 浮动 overlay（offset 不占布局高度），落在标题行下方右侧，不挤压地图也不压指南针。
-        .safeAreaInset(edge: .top, spacing: 16) {
+        .safeAreaInset(edge: .top, spacing: 24) {
             ZStack(alignment: .top) {
                 titleBar
                 speedOverlay
@@ -1885,31 +1844,26 @@ struct ReplayPlayer: View {
     }
 
     private var hud: some View {
-        // Liquid Glass 原生形态：展开层与主控条各自独立成玻璃形状；
+        // Liquid Glass 官方形态：展开层与主控条各自独立成玻璃形状；
         // 用普通 .regular（不用 .interactive()）：interactive 的玻璃层自己参与命中测试并渲染
         // 按压高光——按下时会出现与玻璃边框错位的阴影、且首触被玻璃层吞掉（按钮要按 2~3 次才生效）；
-        // 普通 .regular 是纯背景效果，按钮走 SwiftUI 原生命中，触控一次即达、无按压阴影
+        // 普通 .regular 是纯背景效果，按钮走 SwiftUI 原生命中，触控一次即达、无按压阴影。
+        // 圆角用官方 ConcentricRectangle（iOS 26+）：相对屏幕圆角自动算同心，替代机型硬编码映射表；
+        // minimum 兜底防止离屏幕边较远时算成方角（展开层在屏幕中段，同心值为 0，靠 minimum 保圆角）。
         GlassEffectContainer(spacing: 10) {
             VStack(spacing: 10) {
                 if expanded {
                     detailPanel
                         .padding(12)
                         .padding(.horizontal, 8)
-                        .glassEffect(.regular, in: RoundedRectangle(cornerRadius: 22, style: .continuous))
+                        .glassEffect(.regular, in: ConcentricRectangle(corners: .concentric(minimum: 20), isUniform: true))
                         .transition(.opacity.combined(with: .scale(scale: 0.96, anchor: .bottom)))
                 }
                 controlBar
                     .padding(.horizontal, 16).padding(.vertical, 16)
-                    .glassEffect(.regular, in: RoundedRectangle(cornerRadius: panelGlassRadius, style: .continuous))
+                    .glassEffect(.regular, in: ConcentricRectangle(corners: .concentric(minimum: 20), isUniform: true))
             }
         }
-    }
-
-    /// 面板圆角：四周统一 = 屏幕物理圆角 − 14（水平 14 / 底部 26，以底弧为基准同心），
-    /// 面板整体上移避开 Home 条；读不到屏幕圆角（SE/Home 键机型）时回退 26
-    private var panelGlassRadius: CGFloat {
-        let screenR = UIScreen.main.displayCornerRadius
-        return screenR > 0 ? max(20, screenR - 14) : 26
     }
 
     // ── 主控条：大圆播放钮 + 动画钮 + 可拖进度条 + 百分比 + 展开钮 ──
